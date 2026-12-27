@@ -1,0 +1,217 @@
+"""Scheme-agnostic Fourier-symbol corrector.
+
+Idea (extension of arXiv:2610.09255, which only *measures* provenance):
+any one-step operator -- a cheap finite-difference solver, or a neural
+surrogate trained on an unknown solver -- has an empirical Fourier symbol
+G_meas(k) obtainable by black-box probing (one forward pass per mode).
+If the *exact* symbol G_exact(k) of the underlying PDE is known
+(analytically, from the physics -- not from the scheme), the provenance
+error can be cancelled, mode by mode, with a regularised inverse filter
+
+    C(k) = conj(G_meas) * G_exact / (|G_meas|^2 + lam)      (Wiener form)
+    u_corr = IFFT[ C(k) * FFT[op(u)] ]
+
+No scheme identification is needed: the probe sees whatever operator is
+actually deployed.  Cost of correction = one FFT pair per step, vs. the
+operator itself.  lam and a gain cap keep modes where G_meas ~ 0
+(upwind Nyquist, surrogate spectral bias) from being blown up.
+
+For nonlinear PDEs G_meas is the diagonal (same-mode) Jacobian response
+averaged over base states sampled from the deployed operator's own
+distribution (frozen-coefficient / von Neumann viewpoint), and
+G_exact is the linearised exact symbol (diffusion + advection by the
+mean state).  The corrector then removes the *linear* (dissipative /
+dispersive) part of the provenance error; mode-coupling error is left
+to the base operator and is measured, not assumed away.
+"""
+import numpy as np
+
+
+def probe_symbol(op, n, eps=1e-2, base_states=None):
+    """Empirical diagonal Fourier symbol of a batched operator op.
+
+    op: (B, n) -> (B, n).  base_states: optional states to linearise
+    around (nonlinear case); averaged.  Returns rfft-indexed G[k].
+    Note: for an affine operator op(0)!=0 the subtraction removes it.
+    """
+    x = np.arange(n)
+    if base_states is None:
+        base_states = [np.zeros(n)]
+    acc = np.zeros(n // 2 + 1, dtype=complex)
+    for u0 in base_states:
+        u0 = np.asarray(u0, dtype=float)
+        out0 = op(u0[None, :])[0]
+        for k in range(1, n // 2):
+            probe = u0 + eps * np.cos(2 * np.pi * k * x / n)
+            out = op(probe[None, :])[0] - out0
+            acc[k] += np.fft.rfft(out)[k] / (eps * n / 2)
+    G = acc / len(base_states)
+    G[0] = 1.0
+    if n % 2 == 0:
+        G[n // 2] = 1.0
+    return G
+
+
+def probe_symbols_per_base(op, n, base_states, eps=1e-2):
+    """(B, K) array: diagonal symbol of op linearised around each base state."""
+    x = np.arange(n)
+    out = np.zeros((len(base_states), n // 2 + 1), dtype=complex)
+    for bi, u0 in enumerate(base_states):
+        u0 = np.asarray(u0, dtype=float)
+        out0 = op(u0[None, :])[0]
+        for k in range(1, n // 2):
+            probe = u0 + eps * np.cos(2 * np.pi * k * x / n)
+            o = op(probe[None, :])[0] - out0
+            out[bi, k] = np.fft.rfft(o)[k] / (eps * n / 2)
+        out[bi, 0] = 1.0
+        if n % 2 == 0:
+            out[bi, n // 2] = 1.0
+    return out
+
+
+def ensemble_wiener(G_meas, G_tgt, lam_rel=1e-3, cap=8.0, smooth=1,
+                    gate_rel=1e-2, coh_power=2):
+    """Least-squares diagonal correction over an ensemble of base states.
+
+    G_meas, G_tgt: (B, K) per-base diagonal symbols (same bases, same probes).
+    Per mode C = sum_b conj(Gm_b) Gt_b / (sum_b |Gm_b|^2 + lam).
+    This (unlike ratio-of-averages) is correct when each base state's
+    response carries a different phase.
+
+    Gating: C is shrunk toward 1 by w(k) = coh(k)^p * den_t/(den_t+gate),
+    where coh is the ensemble coherence between measured and target
+    responses.  Modes that are diffusion-dead in the target, or whose
+    response is base-state-incoherent (off-diagonal physics), get w~0
+    and are left alone rather than amplified."""
+    Gm = np.asarray(G_meas); Gt = np.asarray(G_tgt)
+    num = np.sum(np.conj(Gm) * Gt, axis=0)
+    den_m = np.sum(np.abs(Gm) ** 2, axis=0)
+    den_t = np.sum(np.abs(Gt) ** 2, axis=0)
+    lam = lam_rel * den_t  # per-mode shrinkage toward C=1 (never toward 0)
+    C = (num + lam) / (den_m + lam)
+    if smooth > 1:
+        C = _smooth_polar(C, smooth)
+    coh = np.abs(num) / np.sqrt(np.maximum(den_m * den_t, 1e-300))
+    coh = np.clip(coh, 0.0, 1.0)
+    gate = gate_rel * max(np.max(den_t), 1e-30)
+    w = (coh ** coh_power) * (den_t / (den_t + gate))
+    C = 1.0 + w * (C - 1.0)
+    mag = np.abs(C)
+    C = np.where(mag > cap, C * (cap / np.maximum(mag, 1e-30)), C)
+    C[0] = 1.0
+    return C
+
+
+def _smooth_polar(C, window=5):
+    pad = window // 2
+    logmag = np.log(np.abs(C) + 1e-30)
+    phase = np.unwrap(np.angle(C))
+    ker = np.ones(window) / window
+    lm = np.convolve(np.pad(logmag, pad, mode="edge"), ker, mode="valid")[: len(C)]
+    ph = np.convolve(np.pad(phase, pad, mode="edge"), ker, mode="valid")[: len(C)]
+    out = np.exp(lm + 1j * ph)
+    out[0] = C[0]
+    return out
+
+
+def smooth_complex(C, window=5):
+    """Circular moving-average smoothing of a correction spectrum (k>=0)."""
+    if window <= 1:
+        return C
+    pad = window // 2
+    Cp = np.pad(C, pad, mode="edge")
+    kernel = np.ones(window) / window
+    real = np.convolve(Cp.real, kernel, mode="valid")
+    imag = np.convolve(Cp.imag, kernel, mode="valid")
+    out = real + 1j * imag
+    out[0] = C[0]
+    return out[: len(C)]
+
+
+def wiener_correction(G_meas, G_exact, lam_rel=1e-3, cap=8.0, smooth=1):
+    """Regularised inverse-symbol correction C(k), rfft indexing."""
+    lam = lam_rel * np.abs(G_exact) ** 2  # per-mode shrinkage toward C=1
+    C = (np.conj(G_meas) * G_exact + lam) / (np.abs(G_meas) ** 2 + lam)
+    if smooth > 1:
+        C = _smooth_polar(C, smooth)
+    mag = np.abs(C)
+    over = mag > cap
+    C = np.where(over, C * (cap / np.maximum(mag, 1e-30)), C)
+    C[0] = 1.0
+    return C
+
+
+def transfer_correction(op, ref, states, lam_rel=1e-3, cap=3.0, coh_min=0.5,
+                        gain_only=False, smooth=1):
+    """Distribution-regression (statistical transfer function) corrector.
+
+    Fits, per Fourier mode, the complex LS multiplier mapping op's output
+    spectrum to ref's output spectrum over *real* states:
+        C(k) = (sum conj(Yop)Yref + lam) / (sum |Yop|^2 + lam),
+    lam per-mode (lam_rel * sum|Yref|^2) shrinking toward C=1, further
+    shrunk by per-mode correlation coh(k) between the two outputs.
+
+    Use this (not the Jacobian-diagonal probe) for nonlinear operators:
+    a nonlinear op's finite-amplitude per-mode transfer on realised
+    states differs from its infinitesimal diagonal Jacobian response,
+    because mode content arrives via coupling.  Returns (C, coh).
+    """
+    Yo = np.fft.rfft(op(states), axis=-1)
+    Yr = np.fft.rfft(ref(states), axis=-1)
+    num = np.sum(np.conj(Yo) * Yr, axis=0)
+    den_o = np.sum(np.abs(Yo) ** 2, axis=0)
+    den_r = np.sum(np.abs(Yr) ** 2, axis=0)
+    lam = lam_rel * den_r
+    C = (num + lam) / (den_o + lam)
+    coh = np.abs(num) / np.sqrt(np.maximum(den_o * den_r, 1e-300))
+    w = np.clip((coh - coh_min) / max(1.0 - coh_min, 1e-9), 0, 1)
+    C = 1.0 + w * (C - 1.0)
+    if smooth > 1:
+        C = _smooth_polar(C, smooth)
+    if gain_only:
+        C = np.abs(C) + 0j
+    mag = np.abs(C)
+    C = np.where(mag > cap, C * cap / np.maximum(mag, 1e-30), C)
+    C[0] = 1.0
+    return C, coh
+
+
+def transfer_correction_2d(op, ref, states, lam_rel=1e-3, cap=3.0, coh_min=0.5):
+    """2D version: states (B,Nx,Ny), rfft2 over last two axes."""
+    Yo = np.fft.rfft2(op(states), axes=(-2, -1))
+    Yr = np.fft.rfft2(ref(states), axes=(-2, -1))
+    num = np.sum(np.conj(Yo) * Yr, axis=0)
+    den_o = np.sum(np.abs(Yo) ** 2, axis=0)
+    den_r = np.sum(np.abs(Yr) ** 2, axis=0)
+    lam = lam_rel * den_r
+    C = (num + lam) / (den_o + lam)
+    coh = np.abs(num) / np.sqrt(np.maximum(den_o * den_r, 1e-300))
+    w = np.clip((coh - coh_min) / max(1.0 - coh_min, 1e-9), 0, 1)
+    C = 1.0 + w * (C - 1.0)
+    mag = np.abs(C)
+    C = np.where(mag > cap, C * cap / np.maximum(mag, 1e-30), C)
+    C[0, 0] = 1.0
+    return C, coh
+
+
+def apply_correction_2d(op, C):
+    def corrected(u):
+        y = op(u)
+        Y = np.fft.rfft2(y, axes=(-2, -1))
+        return np.fft.irfft2(Y * C, s=y.shape[-2:], axes=(-2, -1))
+    return corrected
+
+
+def apply_correction(op, C):
+    """Wrap operator op with Fourier-domain correction spectrum C."""
+    def corrected(u):
+        y = op(u)
+        Y = np.fft.rfft(y, axis=-1)
+        return np.fft.irfft(Y * C, n=y.shape[-1], axis=-1)
+    return corrected
+
+
+def exact_symbol(k_idx, n, L, dt_step, c=0.0, nu=0.0):
+    """Exact symbol of u_t + c u_x = nu u_xx over one operator step."""
+    kphys = 2 * np.pi * np.asarray(k_idx, dtype=float) / L
+    return np.exp((-nu * kphys**2 - 1j * c * kphys) * dt_step)

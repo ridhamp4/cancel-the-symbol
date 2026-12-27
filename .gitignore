@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+results/corpus_*.npz
+results/*.log
+FormattingGuidelines-IJCAI-27(1).zip
