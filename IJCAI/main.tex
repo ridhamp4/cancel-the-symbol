@@ -21,12 +21,15 @@
 \usepackage{amsmath}
 \usepackage{amssymb}
 \usepackage{amsthm}
+\usepackage{array}
 \usepackage{booktabs}
 \usepackage{multirow}
 \usepackage[switch]{lineno}
 
 \linenumbers
 \urlstyle{same}
+
+\newcolumntype{x}[1]{>{\centering\arraybackslash}p{#1pt}}
 
 \newcommand{\method}{\textsc{SymCancel}}
 \newcommand{\op}{\mathcal{O}}
@@ -66,6 +69,15 @@ Our contributions are threefold. First, we show that a deployed operator's per-m
 
 \section{Problem and Method}
 \label{sec:method}
+
+Figure~\ref{fig:method} summarizes the three steps: pair outputs of the deployed and reference operators on the same calibration states, fit one complex multiplier per Fourier mode, and apply it after a step or inside the RHS.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{../results/figs/fig_method.pdf}
+\caption{\method\ in three steps. Left: paired outputs of the deployed operator $\op$ and trusted reference $\refop$ on the same states. Middle: per-mode complex multiplier $C(k)$, fitted by regularised regression with a coherence gate. Right: the multiplier is applied as a post-step Fourier filter or inserted into a solver RHS as a modified-equation term. Calibration needs no scheme identification and no retraining.}
+\label{fig:method}
+\end{figure*}
 
 \subsection{Operators and Symbols}
 
@@ -164,29 +176,32 @@ All surrogate experiments compare against the uncorrected network and against th
 
 \section{Results}
 
+\begin{table*}[t]
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.08}
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}l*{5}{x{84}}@{}}
+\toprule
+Scheme & Base & Exact $C$ & Wiener & Noisy $10^{-3}$ & Noisy $10^{-1}$ \\
+\midrule
+Centered FD & $3.13\times10^{-1}$ & $<10^{-14}/<10^{-12}$ & $3.1\times10^{-4}/3.2\times10^{-2}$ & $3.4\times10^{-4}/3.5\times10^{-2}$ & $2.8\times10^{-2}/9.3\times10^{-1}$ \\
+Crank--Nicolson & $3.14\times10^{-1}$ & $<10^{-14}/<10^{-12}$ & $3.1\times10^{-4}/3.2\times10^{-2}$ & $3.4\times10^{-4}/3.5\times10^{-2}$ & $2.9\times10^{-2}/9.3\times10^{-1}$ \\
+Lax--Wendroff & $2.95\times10^{-1}$ & $<10^{-14}/<10^{-12}$ & $3.7\times10^{-4}/3.7\times10^{-2}$ & $3.9\times10^{-4}/4.0\times10^{-2}$ & $3.3\times10^{-2}/8.1\times10^{-1}$ \\
+Upwind FD & $3.51\times10^{-1}$ & $<10^{-14}/<10^{-12}$ & $8.4\times10^{-4}/8.1\times10^{-2}$ & $8.6\times10^{-4}/8.2\times10^{-2}$ & $6.8\times10^{-2}/8.0\times10^{-1}$ \\
+\bottomrule
+\end{tabular}
+\caption{Linear advection with $\sigma=0.25$, $\nu=0$: one-step error $\varepsilon_1$ and 100-step rollout error $\varepsilon_{100}$ against the analytic reference, shown as $\varepsilon_1/\varepsilon_{100}$ except for Base, which reports uncorrected $\varepsilon_1$. Exact cancellation uses $\lambda_{\mathrm{rel}}=0$; Wiener uses $\lambda_{\mathrm{rel}}=10^{-3}$; the noisy columns add $10^{-3}$ relative noise during probing with $\lambda_{\mathrm{rel}}=10^{-3}$ and $10^{-1}$.}
+\label{tab:linear}
+\end{table*}
+
 \subsection{Linear Operators: Exact Cancellation and Noise}
 
 For linear constant-coefficient operators, the probe correction is exact by construction. Across all 16 combinations of scheme, CFL number, and viscosity, $\lambda_{\mathrm{rel}}=0$ reduces the one-step relative error from $5.9\times10^{-2}$--$6.0\times10^{-1}$ to at most $7.7\times10^{-15}$, and the 100-step rollout error to at most $7.4\times10^{-13}$. This is a consistency check of the probing and filtering pipeline rather than a discovery: it confirms that no scheme label is needed and that the correction is applied to the deployed operator itself.
 
 Regularisation trades one-step accuracy for noise robustness. With $\lambda_{\mathrm{rel}}=10^{-3}$, the worst one-step error across the same 16 settings is $3.3\times10^{-3}$ and the worst rollout error is $0.26$ (median $0.016$). When $10^{-3}$ relative Gaussian noise is added to the operator during probing, $\lambda_{\mathrm{rel}}=10^{-3}$ keeps the worst one-step error at $3.3\times10^{-3}$ and the worst rollout error at $0.26$; increasing the ridge to $10^{-1}$ weakens the correction, with one-step errors up to $0.20$ and rollout errors up to $0.93$. Table~\ref{tab:linear} shows the representative $\sigma=0.25$, $\nu=0$ rows; the ordering is the same at $\nu>0$ and $\sigma=0.5$. The probe must therefore be regularised toward identity, not treated as an exact inverse, when the deployed operator is noisy.
 
-\begin{table*}[t]
-\centering
-\footnotesize
-\setlength{\tabcolsep}{3.5pt}
-\begin{tabular}{@{}lccccc@{}}
-\toprule
-Scheme & Base & Exact $C$ & Wiener & Noisy $10^{-3}$ & Noisy $10^{-1}$ \\
-\midrule
-Centered FD & $3.13\times10^{-1}$ & $<10^{-14}\,/\,<10^{-12}$ & $3.1\times10^{-4}\,/\,3.2\times10^{-2}$ & $3.4\times10^{-4}\,/\,3.5\times10^{-2}$ & $2.8\times10^{-2}\,/\,9.3\times10^{-1}$ \\
-Crank--Nicolson & $3.14\times10^{-1}$ & $<10^{-14}\,/\,<10^{-12}$ & $3.1\times10^{-4}\,/\,3.2\times10^{-2}$ & $3.4\times10^{-4}\,/\,3.5\times10^{-2}$ & $2.9\times10^{-2}\,/\,9.3\times10^{-1}$ \\
-Lax--Wendroff & $2.95\times10^{-1}$ & $<10^{-14}\,/\,<10^{-12}$ & $3.7\times10^{-4}\,/\,3.7\times10^{-2}$ & $3.9\times10^{-4}\,/\,4.0\times10^{-2}$ & $3.3\times10^{-2}\,/\,8.1\times10^{-1}$ \\
-Upwind FD & $3.51\times10^{-1}$ & $<10^{-14}\,/\,<10^{-12}$ & $8.4\times10^{-4}\,/\,8.1\times10^{-2}$ & $8.6\times10^{-4}\,/\,8.2\times10^{-2}$ & $6.8\times10^{-2}\,/\,8.0\times10^{-1}$ \\
-\bottomrule
-\end{tabular}
-\caption{Linear advection with $\sigma=0.25$, $\nu=0$: one-step error $\varepsilon_1$ and 100-step rollout error $\varepsilon_{100}$ against the analytic reference, shown as $\varepsilon_1/\varepsilon_{100}$ except for Base, which reports uncorrected $\varepsilon_1$. Exact cancellation uses $\lambda_{\mathrm{rel}}=0$; Wiener uses $\lambda_{\mathrm{rel}}=10^{-3}$; the noisy columns add $10^{-3}$ relative noise during probing with $\lambda_{\mathrm{rel}}=10^{-3}$ and $10^{-1}$.}
-\label{tab:linear}
-\end{table*}
+
 
 \subsection{Finite-Difference Solvers: Placement and Calibration}
 \label{sec:solvers}
@@ -199,29 +214,30 @@ Stability is the main difference. Across the 36 Burgers finite-difference rollou
 
 The same correction procedure works on other PDEs. On Kuramoto--Sivashinsky with centered-FD convection, post-step correction reduces one-step error from $4.5\times10^{-4}$ to $1.9\times10^{-5}$ ($24\times$), rollout error from $7.3\times10^{-3}$ to $3.9\times10^{-3}$, and log-spectrum error from $0.251$ to $0.0043$; RHS-level correction gives $8.9\times10^{-5}$ one-step error and $0.154$ log-spectrum error. With upwind convection the one-step error falls from $2.8\times10^{-3}$ to $3.3\times10^{-4}$ and rollout error from $7.5\times10^{-2}$ to $2.6\times10^{-2}$, but the log-spectrum error improves only from $5.49$ to $3.22$: the band includes near-empty high modes, where the remaining error is a multiplicative-ceiling failure. In two dimensions, upwind-FD calibration reduces one-step error from $3.8\times10^{-2}$ to $4.5\times10^{-5}$, 20-step rollout error from $0.351$ to $5.8\times10^{-4}$, and radial log-spectrum error from $3.08$ to $4.7\times10^{-3}$; centered FD improves from $1.2\times10^{-2}$ to $1.1\times10^{-5}$ one-step and from $0.126$ to $1.2\times10^{-4}$ rollout, with radial log-spectrum error $2.7\times10^{-4}$. Figure~\ref{fig:spectra} shows the spectra behind these numbers.
 
-\begin{table}[t]
+\begin{table}[!b]
 \centering
 \footnotesize
-\setlength{\tabcolsep}{3pt}
-\begin{tabular}{@{}llrrr@{}}
+\renewcommand{\arraystretch}{1.08}
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}x{40}l*{3}{x{48}}@{}}
 \toprule
 Setting & Method & $\varepsilon_1$ & $\varepsilon_{100}$ & Log-spec \\
 \midrule
-\multirow{5}{*}{\shortstack[l]{$\nu{=}0.04$\\$N{=}128$\\upwind}}
+\multirow{5}{*}{\begin{tabular}[c]{@{}l@{}}$\nu{=}0.04$\\$N{=}128$\\upwind\end{tabular}}
  & None & $5.63\times10^{-3}$ & $2.56\times10^{-2}$ & $0.226$ \\
  & Post (op) & $1.19\times10^{-3}$ & $2.52\times10^{-3}$ & $0.0768$ \\
  & RHS (op) & $2.44\times10^{-3}$ & $3.53\times10^{-3}$ & $0.0499$ \\
  & Post (ref) & $4.32\times10^{-3}$ & $5.19\times10^{-3}$ & $0.00757$ \\
  & Oracle & $4.32\times10^{-3}$ & $5.19\times10^{-3}$ & $0.00780$ \\
 \midrule
-\multirow{5}{*}{\shortstack[l]{$\nu{=}0.04$\\$N{=}128$\\centered}}
+\multirow{5}{*}{\begin{tabular}[c]{@{}l@{}}$\nu{=}0.04$\\$N{=}128$\\centered\end{tabular}}
  & None & $1.94\times10^{-3}$ & $3.66\times10^{-3}$ & $0.204$ \\
  & Post (op) & $9.63\times10^{-4}$ & $2.71\times10^{-3}$ & $0.0461$ \\
  & RHS (op) & $7.34\times10^{-4}$ & $1.57\times10^{-3}$ & $0.0220$ \\
  & Post (ref) & $7.75\times10^{-4}$ & $1.07\times10^{-3}$ & $0.00385$ \\
  & Oracle & $7.75\times10^{-4}$ & $1.07\times10^{-3}$ & $0.00364$ \\
 \midrule
-\multirow{4}{*}{\shortstack[l]{$\nu{=}0.01$\\$N{=}64$\\upwind}}
+\multirow{4}{*}{\begin{tabular}[c]{@{}l@{}}$\nu{=}0.01$\\$N{=}64$\\upwind\end{tabular}}
  & None & $4.91\times10^{-2}$ & $0.188$ & $0.605$ \\
  & Post (op) & $6.44\times10^{-2}$ & div. & div. \\
  & Post (ref) & $3.97\times10^{-2}$ & $9.78$ & $1.71$ \\
@@ -234,8 +250,8 @@ Setting & Method & $\varepsilon_1$ & $\varepsilon_{100}$ & Log-spec \\
 
 \begin{figure*}[t]
 \centering
-\includegraphics[width=0.95\textwidth]{../results/figs/fig_spectra.pdf}
-\caption{Rollout spectra. (a) Forced Burgers ($\nu=0.04$, upwind FD): the uncorrected scheme leaves an artificial high-mode tail that post-step and RHS-level correction suppress; (b) two-dimensional advection--diffusion (upwind FD, rollout 20): the corrected radial spectrum tracks the spectral reference over ten decades while the uncorrected solver is strongly damped at high modes. Panel (a) uses 50 calibration states from the upwind-FD trajectory; panel (b) uses 200 Gaussian-filtered random calibration states.}
+\includegraphics[width=0.97\textwidth]{../results/figs/fig_spectra.pdf}
+\caption{Burgers and two-dimensional spectra with a concrete error profile. (a) Pointwise error $u-u_{\mathrm{ref}}$ after 200 macro-steps of forced Burgers ($\nu=0.04$, upwind FD): the uncorrected error (coral, dashed) is up to ten times larger than after post-step (purple, dash-dotted) or RHS (teal, dotted) correction. (b) Mean amplitude spectrum of the same rollouts: the uncorrected scheme leaves an artificial high-mode tail that both corrections suppress, while the spectral reference is dealiased above mode 42. (c) Two-dimensional advection--diffusion (upwind FD, rollout 20) on radial shells: the corrected spectrum tracks the spectral reference over ten decades. Panels (a,b) use 50 upwind-FD trajectory calibration states; panel (c) uses 200 Gaussian-filtered random states. The shared legend applies where curves appear; the spectral reference has zero error in (a) and the RHS curve is omitted in (c).}
 \label{fig:spectra}
 \end{figure*}
 
@@ -253,8 +269,9 @@ Fine-tuning on exact data is a weaker use of reference information. On the seed-
 \begin{table*}[t]
 \centering
 \footnotesize
+\renewcommand{\arraystretch}{1.08}
 \setlength{\tabcolsep}{4pt}
-\begin{tabular}{llccccc}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}ll*{5}{x{58}}@{}}
 \toprule
 Arch. & Corpus & \multicolumn{2}{c}{One-step} & \multicolumn{2}{c}{Rollout-200} & Gain-only \\
 \cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(l){7-7}
@@ -267,15 +284,15 @@ FNO & spectral & $1.73\times10^{-4}$ & $7.50\times10^{-5}$ & $3.99\times10^{-2}$
 FNO & upwind & $1.53\times10^{-2}$ & $1.95\times10^{-4}$ & $4.18\times10^{-2}$ & $3.83\times10^{-2}$ & $1.64$ \\
 FNO & centered & $2.35\times10^{-3}$ & $6.30\times10^{-5}$ & $3.53\times10^{-2}$ & $1.25\times10^{-2}$ & $1.26$ \\
 \bottomrule
-\end{tabular}
+\end{tabular*}
 \caption{Neural surrogates on forced Burgers, means over two seeds. ``Transfer'' uses reference-state calibration; baseline log-spectrum errors are $0.013$--$0.219$ for CNN and $0.0070$--$0.202$ for FNO. Gain-only correction uses operator-rollout calibration, preserves only $|C|$, and the column reports its log-spectrum error; transfer log-spectrum errors are at most $0.011$ in all six cells. Jacobian-probe correction is not in the table: it explodes in all twelve networks (Section~\ref{sec:surrogates}).}
 \label{tab:surrogates}
 \end{table*}
 
 \begin{figure*}[t]
 \centering
-\includegraphics[width=0.92\textwidth]{../results/figs/fig_probe_transfer.pdf}
-\caption{Why Jacobian probing fails on nonlinear surrogates. Magnitude $|C(k)|$ of the fitted correction for the seed-0 CNN and FNO trained on upwind Burgers. The transfer regression (solid, 50 rollout states) stays near identity at low modes where the surrogate is accurate, then adapts at high modes. The Jacobian-probe fit (dashed, 10 base states, gain cap 2) saturates the cap over most low modes and oscillates, which causes the explosions in Section~\ref{sec:surrogates}.}
+\includegraphics[width=0.96\textwidth]{../results/figs/fig_probe_transfer.pdf}
+\caption{Why Jacobian probing fails on nonlinear surrogates. Magnitude $|C(k)|$ of the fitted correction for seed-0 CNN and FNO networks trained on upwind Burgers. The transfer regression (purple, solid, 50 rollout states) stays near identity at low modes where the surrogate is accurate, then adapts at high modes. The Jacobian-probe fit (coral, dashed, 10 base states, gain cap 2) saturates the cap (dotted horizontal line) over most low modes and oscillates, which causes the explosions in Section~\ref{sec:surrogates}.}
 \label{fig:probe_transfer}
 \end{figure*}
 
