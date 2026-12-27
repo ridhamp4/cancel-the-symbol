@@ -1,0 +1,322 @@
+%%%% ijcai27.tex
+\typeout{IJCAI--27 Paper}
+
+\documentclass{article}
+\pdfpagewidth=8.5in
+\pdfpageheight=11in
+\usepackage{ijcai27}
+
+\usepackage{iftex}
+\ifxetex
+  \usepackage{newtxtext}
+\else
+  \usepackage{times}
+\fi
+\usepackage[round]{natbib}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage[utf8]{inputenc}
+\usepackage[small]{caption}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage[switch]{lineno}
+
+\linenumbers
+\urlstyle{same}
+
+\newcommand{\method}{\textsc{SymCancel}}
+\newcommand{\op}{\mathcal{O}}
+\newcommand{\refop}{\mathcal{R}}
+\newcommand{\F}{\mathcal{F}}
+
+\providecommand{\pdfinfo}[1]{}
+\pdfinfo{
+/TemplateVersion (IJCAI.2027.1)
+}
+
+\title{Cancel the Symbol: Scheme-Agnostic Fourier Correction of Numerical Solvers and Neural Surrogates}
+
+\author{
+    Anonymous Author(s)
+    \affiliations
+    Paper under double-blind review
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Neural partial differential equation (PDE) surrogates and finite-difference solvers inherit the discretization error of their data-generating or update scheme. A deployed one-step operator's per-mode complex Fourier transfer can be fitted from black-box state--output pairs against a trusted reference and cancelled without scheme identification or retraining. The multiplier acts after a surrogate step or as a modified-equation term in a solver's right-hand side. On linear advection--diffusion it cancels to round-off; on Burgers, Kuramoto--Sivashinsky, and two-dimensional problems it reduces errors and restores spectra. Across twelve convolutional neural network (CNN) and Fourier neural operator (FNO) surrogates, one-step error falls by 2.3--79$\times$; Jacobian probing, gain-only correction, and fine-tuning fail or underperform. Failures arise under forcing shifts, low-viscosity coarse grids, and dead modes.
+\end{abstract}
+
+\section{Introduction}
+
+Neural surrogates and coarse numerical solvers are used where repeated PDE simulation is expensive, from weather and climate prediction to turbulence modeling and engineering design \citep{barsinai2019learning,duraisamy2019turbulence,rasp2020weatherbench,thuerey2020deep,kochkov2021mlcfd,li2021fourier,lam2023learning,kochkov2024neural,price2025probabilistic}. Their accuracy is often reported against the numerical solver that produced their training data. That benchmark measures agreement with a teacher, not with the PDE: a finite-difference teacher has its own truncation error, which a sufficiently expressive surrogate can learn. \citet{patel2026symbol} measured this provenance by probing a surrogate's empirical Fourier symbol and found that networks trained on one scheme reproduce that scheme's symbol, whereas fine-tuning moves the symbol while an architecture-dependent floor remains.
+
+The standard remedies keep the surrogate tied to better data. One can regenerate data with a finer or higher-order solver, fine-tune on exact samples, train the solver and the learned component together \citep{um2020solver,list2022learned}, or compare against a reference solver. Each remedy either pays the reference solver's cost during data generation or changes the learned weights, and none turns the deployed operator's measured discretization error into an explicit, removable object. This leaves a practical question: once the scheme's symbol has been measured, can it be cancelled without retraining and without telling the corrector which scheme is deployed?
+
+We answer yes, with a qualification that shapes the method. For linear constant-coefficient operators, probing the deployed operator recovers its Fourier symbol, and the exact reference symbol gives an inverse filter that cancels the step to round-off. For nonlinear operators, the natural extension---inverting the diagonal Jacobian response measured by single-mode probing---is wrong: finite-amplitude mode content arrives through coupling, so the infinitesimal diagonal response overstates the transfer correction and makes rollouts explode. The remedy is to regress the complex transfer from deployed output spectra to reference output spectra on realised states, shrink it toward the identity in a coherence-weighted way, and apply it either after the step or as a linear modified-equation term inside a solver's right-hand side. We call this procedure \method.
+
+Our contributions are threefold. First, we show that a deployed operator's per-mode Fourier transfer can be fitted from black-box state--output pairs and cancelled, and that the natural Jacobian-probe extension is qualitatively wrong for nonlinear operators: it over-corrects finite-amplitude transfer and explodes rollouts, whereas distribution-regression transfer fitting works. Second, across linear advection--diffusion, forced Burgers, Kuramoto--Sivashinsky, a two-dimensional problem, and twelve CNN and FNO surrogates trained on three schemes, the fitted complex corrector reduces one-step error by up to 79$\times$ and restores rollout spectra; ablations and baselines show that the complex phase, reference-state calibration, and coherence gating are essential. Third, we establish where the correction breaks---forcing-regime shifts, low-viscosity coarse grids, and modes with no coherent signal---and separate its measured cost from unvalidated solver speedups.
+
+\section{Problem and Method}
+\label{sec:method}
+
+\subsection{Operators and Symbols}
+
+Let $u \in \mathbb{R}^{N}$ be a periodic grid state, and let $\op:\mathbb{R}^{N}\to\mathbb{R}^{N}$ be the deployed one-step operator, which advances the state by one macro-step $T$. The operator may be a finite-difference solver or a trained neural surrogate; we treat it as a black box and assume no knowledge of its scheme. Let $\refop$ be a trusted reference operator for the same macro-step, such as a dealiased spectral solver or, for linear constant-coefficient problems, the analytic exponential. With $\F$ the discrete Fourier transform and $\F^{-1}$ its inverse, we apply a diagonal Fourier multiplier $C$ to the output of $\op$:
+\begin{equation}
+  \mathcal{C}_{C}(\op)(u)
+  = \F^{-1}\!\left[ C(k)\,\F[\op(u)](k) \right].
+  \label{eq:post}
+\end{equation}
+The correction adds one fast Fourier transform (FFT) pair per application. The target is to choose $C$ from calibration data so that $\mathcal{C}_{C}(\op)$ matches $\refop$ on states drawn from the deployment distribution. For a linear constant-coefficient operator, $\F[\op(u)](k)=G_{\op}(k)\hat u_k$, and the exact reference has symbol $G_{\mathrm{ref}}(k)$; cancelling the error means finding $C(k)\approx G_{\mathrm{ref}}(k)/G_{\op}(k)$.
+
+\subsection{Linear Case: Black-Box Probing}
+
+For a linear operator, for each Fourier mode $k$, let $c_k(x)=\cos(2\pi k x/N)$ and perturb $B$ base states by $\epsilon c_k$. One batched operator call per mode gives
+\begin{equation}
+  G_{\mathrm{m}}(k)
+  = \frac{1}{B}\sum_{b=1}^{B}
+  \frac{\F\!\left[\op(u_b+\epsilon c_k)-\op(u_b)\right]_k}{\epsilon N/2}.
+  \label{eq:probe}
+\end{equation}
+Using $G_{\mathrm{ref}}$ from the reference dynamics, we fit the per-mode complex correction with a ridge toward the identity $C=1$:
+\begin{equation}
+  C(k)=
+  \frac{\overline{G_{\mathrm{m}}(k)}\,G_{\mathrm{ref}}(k)+\lambda_k}
+       {|G_{\mathrm{m}}(k)|^{2}+\lambda_k},
+  \label{eq:wiener}
+\end{equation}
+where $\lambda_k=\lambda_{\mathrm{rel}}|G_{\mathrm{ref}}(k)|^{2}$. At $\lambda_{\mathrm{rel}}=0$, $C(k)=G_{\mathrm{ref}}(k)/G_{\mathrm{m}}(k)$ and the corrected linear step equals the reference step to round-off. With $\lambda_{\mathrm{rel}}>0$, modes with weak or noisy response are shrunk toward $C=1$ rather than amplified. A gain cap $|C(k)|\le \kappa$ guards against residual near-singular directions. Equation~\eqref{eq:wiener} is the classic regularised inverse filter, written per mode with a target-dependent ridge; its role here is to turn the probe into a correction without any scheme identification.
+
+\subsection{Nonlinear Case: Transfer Regression}
+\label{sec:transfer}
+
+For a nonlinear operator, a single-mode perturbation generates harmonics and the diagonal of the Jacobian does not describe the transfer of energy between modes on realised states. The mismatch is not a small bias. In our Burgers surrogates, the Jacobian-probe multiplier reaches the gain cap at many low modes although the realised transfer correction is within a few percent of identity; applying the probe correction raises one-step error to $0.40$--$0.76$ and makes rollouts diverge (Section~\ref{sec:surrogates}). The correct object is not an infinitesimal response but the statistical transfer between the spectra of the deployed and reference outputs.
+
+Let $\{u_b\}_{b=1}^{n_{\mathrm{cal}}}$ be calibration states, and let
+$Y_{\op,b}=\F[\op(u_b)]$ and $Y_{\mathrm{ref},b}=\F[\refop(u_b)]$.
+For each mode, the complex least-squares multiplier with a ridge toward one is
+\begin{equation}
+  C(k)=
+  \frac{\sum_{b=1}^{n_{\mathrm{cal}}}\overline{Y_{\op,b}(k)}\,Y_{\mathrm{ref},b}(k)+\lambda_k}
+       {\sum_{b=1}^{n_{\mathrm{cal}}}|Y_{\op,b}(k)|^{2}+\lambda_k},
+  \label{eq:transfer}
+\end{equation}
+where $\lambda_k=\lambda_{\mathrm{rel}}\sum_{b=1}^{n_{\mathrm{cal}}}|Y_{\mathrm{ref},b}(k)|^{2}$. We further shrink toward one where the two outputs are incoherent. With $S_{\op}(k)=\sum_b|Y_{\op,b}(k)|^{2}$ and $S_{\mathrm{ref}}(k)=\sum_b|Y_{\mathrm{ref},b}(k)|^{2}$, the per-mode coherence is
+\begin{equation}
+  \rho(k)=\frac{\left|\sum_b \overline{Y_{\op,b}(k)}\,Y_{\mathrm{ref},b}(k)\right|}
+               {\sqrt{S_{\op}(k)\,S_{\mathrm{ref}}(k)}},
+  \label{eq:coh}
+\end{equation}
+and the gated correction is
+\begin{equation}
+  C_{\mathrm{g}}(k)=1+w(k)\big(C(k)-1\big),
+  \label{eq:gate}
+\end{equation}
+with $w(k)=\operatorname{clip}\!\left((\rho(k)-\rho_{\min})/(1-\rho_{\min}),0,1\right)$, followed by the cap $|C_{\mathrm{g}}|\le \kappa$ and $C(0)=1$. The gate protects modes with no coherent signal, such as diffusion-dead high modes, from being rescaled. We use $\lambda_{\mathrm{rel}}=10^{-3}$, $\rho_{\min}=0.5$, $\kappa=3$, and $n_{\mathrm{cal}}=50$ unless stated; polar smoothing and gain-only variants are evaluated as ablations.
+
+Two calibration distributions are possible. \emph{Reference-state} calibration collects $u_b$ along trajectories of $\refop$ after spin-up; it requires the trusted reference solver but no assumptions about the deployed operator. \emph{Operator-state} calibration collects $u_b$ along a trajectory of $\op$ itself; it is cheaper in deployment when the reference solver is costly but can drift on unstable surrogates or under-resolved schemes. Both require one operator step and one reference step per calibration state, which are cheap and offline.
+
+\subsection{Post-Step and Right-Hand-Side Placement}
+
+Equation~\eqref{eq:post} is the post-step placement: it wraps any operator and needs only input--output access. When the deployed solver exposes its right-hand side (RHS), the same fitted spectrum can be inserted inside the dynamics. We add the fitted linear multiplier to the original solver RHS:
+\begin{equation}
+\begin{aligned}
+  A(k)&=\frac{\log C(k)}{T},\\
+  \mathrm{RHS}_{\mathrm{corr}}(u)
+  &=\mathrm{RHS}(u)+\F^{-1}\!\left[A(k)\,\F[u](k)\right],
+\end{aligned}
+  \label{eq:rhs}
+\end{equation}
+where $\mathrm{RHS}(u)$ is the uncorrected right-hand side, $\log$ is the continuous branch, and $T$ the macro-step. The real part of $A$ supplies anti-diffusion and the imaginary part a phase-speed correction; this is a modified-equation or deferred-correction term \citep{pereyra1967iterated,hirt1968heuristic,warming1974modified,dutt2000spectral}. In an exponential integrator for Kuramoto--Sivashinsky (KS) we add $A$ to the linear operator and recompute the coefficients of the fourth-order exponential time-differencing Runge--Kutta (ETDRK4) scheme \citep{cox2002exponential,kassam2005fourth}. The RHS-level form lets nonlinear coupling see the corrected linear operator at every stage, at the cost of applying the multiplier at each stage rather than once per step; we compare both placements in Section~\ref{sec:solvers}.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+We evaluate on four periodic PDE families and on learned surrogates trained on three numerical schemes. All operators map a batch of grid states to the next macro-step state. We report three error measures against the reference rollout: relative pointwise $L_2$ error at one step and after $S$ steps, computed as the batch root-mean-square error (RMSE) divided by the reference RMSE; the absolute log-amplitude spectral error averaged over a band $\mathcal{B}$,
+$\frac{1}{|\mathcal{B}|}\sum_{k\in\mathcal{B}}|\log(|\hat u_{c,k}|+\epsilon)-\log(|\hat u_{r,k}|+\epsilon)|$
+with $\epsilon=10^{-12}$; and whether rollouts remain finite. All experiments run in NumPy and PyTorch on central processing units (CPUs).
+
+\textbf{Linear advection--diffusion.}
+We solve $u_t+u_x=\nu u_{xx}$ on $[0,1)$ with $N=128$, Courant--Friedrichs--Lewy (CFL) numbers $\sigma\in\{0.25,0.5\}$, and $\nu\in\{0,0.005,0.02\}$. The deployed operators are first-order upwind or centered finite-difference (FD) schemes with four substeps of fourth-order Runge--Kutta (RK4), plus Crank--Nicolson and Lax--Wendroff when $\nu=0$ \citep{crank1947practical,lax1960systems}. The reference is the analytic symbol over the macro-step. Rollouts last 100 steps. Probe noise is Gaussian with standard deviation $10^{-3}$ times the output standard deviation added to the operator during probing only.
+
+\textbf{Forced Burgers.}
+We solve $u_t+u\,u_x=\nu u_{xx}+f(x)$ on $[0,2\pi)$ \citep{burgers1948mathematical}, with $N\in\{64,128\}$, $\nu\in\{0.01,0.04,0.1\}$, fixed forcing $f$, time step $1.5\times10^{-3}$, and 15 RK4 substeps per macro-step; the reference is a dealiased spectral solver \citep{trefethen2000spectral}. Upwind and centered finite-difference operators use flux-form convection and a three-point diffusion symbol. We use three seeds, 16 held states drawn from reference trajectories, rollout length 100, and report the mean over seeds. Calibration uses 50 states collected along reference-state or operator-state trajectories. We also fit an oracle diagonal correction on the 16 held states and a Jacobian-probe correction on ten states.
+
+\textbf{Kuramoto--Sivashinsky.}
+We solve $u_t+u\,u_x+u_{xx}+u_{xxxx}=0$ on $[0,22)$ with $N=128$, macro-step $0.05$, and ETDRK4 \citep{kuramoto1976persistent,sivashinsky1977nonlinear}. Deployed operators use centered or upwind finite-difference convection and finite-difference linear symbols; the reference is spectral with a two-thirds dealiasing mask. Calibration uses 50 states along the deployed attractor, held states come from the reference, and rollouts last 200 steps with spectral band $[4,32)$.
+
+\textbf{Two-dimensional advection--diffusion.}
+We solve $u_t+u_x+0.5u_y=0.02\Delta u$ on $[0,2\pi)^2$ with $N^2=64^2$, macro-step $0.02$, and 20 RK4 substeps. Inputs are Gaussian-filtered random fields; 200 states calibrate and 32 are held out. Deployed operators are upwind or centered finite differences and the reference is spectral. Rollouts last 20 steps; spectral error uses radial shells $4\le r<20$.
+
+\textbf{Surrogates.}
+We train a residual one-dimensional CNN (width 32, kernel 5, five hidden layers) and a one-dimensional Fourier neural operator (width 24, 32 retained modes, four layers) on pairs from spectral, upwind, or centered Burgers at $N=128$, $\nu=0.04$. Each corpus contains 2994 consecutive state--next-state pairs from six trajectories; networks are trained for 60 epochs with Adam and input noise $0.03$ times the data standard deviation, with two seeds per architecture--corpus cell (twelve networks). Calibration uses 50 states, either along a reference trajectory or along the surrogate's own rollout, and evaluation uses 32 held states for one-step error and four initial states for 200-step rollouts with band $[16,40)$. As a data-driven baseline, we fine-tune the seed-0 CNN on 25 exact reference samples for 30 epochs at learning rate $10^{-4}$.
+
+\textbf{Baselines and ablations.}
+All surrogate experiments compare against the uncorrected network and against three natural baselines: a Jacobian-probe post-step correction fitted on ten base states with Wiener shrinkage and coherence gating, a transfer correction fitted on surrogate-rollout states, and a gain-only correction that discards the phase of $C$. We ablate $\lambda_{\mathrm{rel}}$, the cap $\kappa$, $\rho_{\min}$, $n_{\mathrm{cal}}$, and polar smoothing on FD, CNN, and FNO upwind operators; defaults are as in Section~\ref{sec:method}. To test regime transfer we fit on forcing $f$ and deploy on $1.5f$, and vice versa.
+
+\section{Results}
+
+\subsection{Linear Operators: Exact Cancellation and Noise}
+
+For linear constant-coefficient operators, the probe correction is exact by construction. Across all 16 combinations of scheme, CFL number, and viscosity, $\lambda_{\mathrm{rel}}=0$ reduces the one-step relative error from $5.9\times10^{-2}$--$6.0\times10^{-1}$ to at most $7.7\times10^{-15}$, and the 100-step rollout error to at most $7.4\times10^{-13}$. This is a consistency check of the probing and filtering pipeline rather than a discovery: it confirms that no scheme label is needed and that the correction is applied to the deployed operator itself.
+
+Regularisation trades one-step accuracy for noise robustness. With $\lambda_{\mathrm{rel}}=10^{-3}$, the worst one-step error across the same 16 settings is $3.3\times10^{-3}$ and the worst rollout error is $0.26$ (median $0.016$). When $10^{-3}$ relative Gaussian noise is added to the operator during probing, $\lambda_{\mathrm{rel}}=10^{-3}$ keeps the worst one-step error at $3.3\times10^{-3}$ and the worst rollout error at $0.26$; increasing the ridge to $10^{-1}$ weakens the correction, with one-step errors up to $0.20$ and rollout errors up to $0.93$. Table~\ref{tab:linear} shows the representative $\sigma=0.25$, $\nu=0$ rows; the ordering is the same at $\nu>0$ and $\sigma=0.5$. The probe must therefore be regularised toward identity, not treated as an exact inverse, when the deployed operator is noisy.
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Scheme & Base & Exact $C$ & Wiener & Noisy $10^{-3}$ & Noisy $10^{-1}$ \\
+\midrule
+Centered FD & $3.13\times10^{-1}$ & $<10^{-14}\,/\,<10^{-12}$ & $3.1\times10^{-4}\,/\,3.2\times10^{-2}$ & $3.4\times10^{-4}\,/\,3.5\times10^{-2}$ & $2.8\times10^{-2}\,/\,9.3\times10^{-1}$ \\
+Crank--Nicolson & $3.14\times10^{-1}$ & $<10^{-14}\,/\,<10^{-12}$ & $3.1\times10^{-4}\,/\,3.2\times10^{-2}$ & $3.4\times10^{-4}\,/\,3.5\times10^{-2}$ & $2.9\times10^{-2}\,/\,9.3\times10^{-1}$ \\
+Lax--Wendroff & $2.95\times10^{-1}$ & $<10^{-14}\,/\,<10^{-12}$ & $3.7\times10^{-4}\,/\,3.7\times10^{-2}$ & $3.9\times10^{-4}\,/\,4.0\times10^{-2}$ & $3.3\times10^{-2}\,/\,8.1\times10^{-1}$ \\
+Upwind FD & $3.51\times10^{-1}$ & $<10^{-14}\,/\,<10^{-12}$ & $8.4\times10^{-4}\,/\,8.1\times10^{-2}$ & $8.6\times10^{-4}\,/\,8.2\times10^{-2}$ & $6.8\times10^{-2}\,/\,8.0\times10^{-1}$ \\
+\bottomrule
+\end{tabular}
+\caption{Linear advection with $\sigma=0.25$, $\nu=0$: one-step error $\varepsilon_1$ and 100-step rollout error $\varepsilon_{100}$ against the analytic reference, shown as $\varepsilon_1/\varepsilon_{100}$ except for Base, which reports uncorrected $\varepsilon_1$. Exact cancellation uses $\lambda_{\mathrm{rel}}=0$; Wiener uses $\lambda_{\mathrm{rel}}=10^{-3}$; the noisy columns add $10^{-3}$ relative noise during probing with $\lambda_{\mathrm{rel}}=10^{-3}$ and $10^{-1}$.}
+\label{tab:linear}
+\end{table*}
+
+\subsection{Finite-Difference Solvers: Placement and Calibration}
+\label{sec:solvers}
+
+Table~\ref{tab:fd} and Figure~\ref{fig:spectra} summarise the Burgers finite-difference results. On the well-resolved upwind case ($N=128$, $\nu=0.04$), post-step transfer correction with operator-state calibration reduces one-step error by $4.7\times$ and rollout error by $10.2\times$; RHS-level correction with the same calibration reduces rollout error by $7.2\times$ and gives the lowest log-spectrum error among operator-calibrated variants ($0.0499$ versus $0.0768$). Centered FD follows the same ordering: post-step correction reduces rollout error by $1.35\times$ and log-spectrum error from $0.204$ to $0.0461$, while RHS-level reduces one-step error by $2.6\times$ and rollout error by $2.3\times$.
+
+Reference-state calibration changes the picture in the direction we recommend. With 50 reference states, the post-step correction matches the oracle diagonal fit on the held states in both $\nu=0.04$ Burgers settings: upwind gives $4.3\times10^{-3}$ one-step, $5.2\times10^{-3}$ rollout, and $7.6\times10^{-3}$ log-spectrum error, indistinguishable from the oracle; centered gives $7.8\times10^{-4}$, $1.1\times10^{-3}$, and $3.9\times10^{-3}$. In the centered case this is a $3.4\times$ reduction in rollout and a $53\times$ reduction in log-spectrum error over the uncorrected solver. Reference-state calibration sometimes gives larger pointwise rollout error than operator-state calibration, as in upwind ($5.2\times10^{-3}$ versus $2.5\times10^{-3}$); it compensates with substantially lower spectral error and stability.
+
+Stability is the main difference. Across the 36 Burgers finite-difference rollouts (three seeds, two schemes, two grids, three viscosities), post-step correction with operator-state calibration is finite in 22 of 36 cases, whereas reference-state calibration is finite in all 36; RHS-level correction is finite in 27 of 36 with operator-state calibration and 36 of 36 with reference-state calibration. The failures concentrate at $\nu=0.01$, where the operator's attractor is strongly damped and calibration states from it do not represent the reference distribution. Table~\ref{tab:fd} makes the low-viscosity boundary explicit: at $N=64$, $\nu=0.01$, operator-calibrated post-step correction diverges, and reference-state calibration remains finite but makes the rollout worse ($0.188$ to $9.78$), with even the oracle diagonal fit worse than the uncorrected solver ($2.58$). Here no diagonal multiplier is sufficient; we return to this failure in Section~\ref{sec:robustness}.
+
+The same correction procedure works on other PDEs. On Kuramoto--Sivashinsky with centered-FD convection, post-step correction reduces one-step error from $4.5\times10^{-4}$ to $1.9\times10^{-5}$ ($24\times$), rollout error from $7.3\times10^{-3}$ to $3.9\times10^{-3}$, and log-spectrum error from $0.251$ to $0.0043$; RHS-level correction gives $8.9\times10^{-5}$ one-step error and $0.154$ log-spectrum error. With upwind convection the one-step error falls from $2.8\times10^{-3}$ to $3.3\times10^{-4}$ and rollout error from $7.5\times10^{-2}$ to $2.6\times10^{-2}$, but the log-spectrum error improves only from $5.49$ to $3.22$: the band includes near-empty high modes, where the remaining error is a multiplicative-ceiling failure. In two dimensions, upwind-FD calibration reduces one-step error from $3.8\times10^{-2}$ to $4.5\times10^{-5}$, 20-step rollout error from $0.351$ to $5.8\times10^{-4}$, and radial log-spectrum error from $3.08$ to $4.7\times10^{-3}$; centered FD improves from $1.2\times10^{-2}$ to $1.1\times10^{-5}$ one-step and from $0.126$ to $1.2\times10^{-4}$ rollout, with radial log-spectrum error $2.7\times10^{-4}$. Figure~\ref{fig:spectra} shows the spectra behind these numbers.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Setting & Method & $\varepsilon_1$ & $\varepsilon_{100}$ & Log-spec \\
+\midrule
+\multirow{5}{*}{\shortstack[l]{$\nu{=}0.04$\\$N{=}128$\\upwind}}
+ & None & $5.63\times10^{-3}$ & $2.56\times10^{-2}$ & $0.226$ \\
+ & Post (op) & $1.19\times10^{-3}$ & $2.52\times10^{-3}$ & $0.0768$ \\
+ & RHS (op) & $2.44\times10^{-3}$ & $3.53\times10^{-3}$ & $0.0499$ \\
+ & Post (ref) & $4.32\times10^{-3}$ & $5.19\times10^{-3}$ & $0.00757$ \\
+ & Oracle & $4.32\times10^{-3}$ & $5.19\times10^{-3}$ & $0.00780$ \\
+\midrule
+\multirow{5}{*}{\shortstack[l]{$\nu{=}0.04$\\$N{=}128$\\centered}}
+ & None & $1.94\times10^{-3}$ & $3.66\times10^{-3}$ & $0.204$ \\
+ & Post (op) & $9.63\times10^{-4}$ & $2.71\times10^{-3}$ & $0.0461$ \\
+ & RHS (op) & $7.34\times10^{-4}$ & $1.57\times10^{-3}$ & $0.0220$ \\
+ & Post (ref) & $7.75\times10^{-4}$ & $1.07\times10^{-3}$ & $0.00385$ \\
+ & Oracle & $7.75\times10^{-4}$ & $1.07\times10^{-3}$ & $0.00364$ \\
+\midrule
+\multirow{4}{*}{\shortstack[l]{$\nu{=}0.01$\\$N{=}64$\\upwind}}
+ & None & $4.91\times10^{-2}$ & $0.188$ & $0.605$ \\
+ & Post (op) & $6.44\times10^{-2}$ & div. & div. \\
+ & Post (ref) & $3.97\times10^{-2}$ & $9.78$ & $1.71$ \\
+ & Oracle & $3.91\times10^{-2}$ & $2.58$ & $1.26$ \\
+\bottomrule
+\end{tabular}
+\caption{Forced Burgers finite-difference solvers, means over three seeds. Post and RHS denote post-step and RHS-level transfer correction; ``op'' and ``ref'' denote operator-state and reference-state calibration. Oracle fits the diagonal correction on held states; div.\ marks divergence. At low viscosity and coarse grid, every diagonal correction fails to improve rollout accuracy, delimiting the method.}
+\label{tab:fd}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{../results/figs/fig_spectra.pdf}
+\caption{Rollout spectra. (a) Forced Burgers ($\nu=0.04$, upwind FD): the uncorrected scheme leaves an artificial high-mode tail that post-step and RHS-level correction suppress; (b) two-dimensional advection--diffusion (upwind FD, rollout 20): the corrected radial spectrum tracks the spectral reference over ten decades while the uncorrected solver is strongly damped at high modes. Panel (a) uses 50 calibration states from the upwind-FD trajectory; panel (b) uses 200 Gaussian-filtered random calibration states.}
+\label{fig:spectra}
+\end{figure*}
+
+\subsection{Neural Surrogates: Transfer Fitting versus Probing}
+\label{sec:surrogates}
+
+Table~\ref{tab:surrogates} reports the twelve trained networks, aggregated as means over two seeds per cell. With reference-state calibration, transfer correction reduces one-step error in all six architecture--corpus cells, by factors between $2.3\times$ (FNO, spectral) and $78.8\times$ (FNO, upwind), and reduces log-spectrum error to between $1.7\times10^{-4}$ and $0.0108$ in every cell. Rollout pointwise error improves by $1.1$--$4.9\times$ in five cells. The exception is the upwind-trained CNN, where pointwise rollout error worsens from $5.9\times10^{-2}$ to $9.3\times10^{-2}$ even though its log-spectrum error falls from $0.219$ to $2.9\times10^{-3}$: in a chaotic rollout, pointwise error is dominated by phase divergence, which a per-mode amplitude correction cannot remove. Restoring the spectrum is still the meaningful improvement, as the low log-spectrum errors show.
+
+The baselines isolate what matters. A Jacobian-probe correction fails in all twelve networks (Figure~\ref{fig:probe_transfer}): six FNO rollouts become non-finite, and the six finite CNN rollouts grow to relative errors of $10^{24}$--$10^{26}$ while per-cell mean one-step errors are $0.40$--$0.43$ for CNN and $0.76$ for FNO. Gain-only correction, which keeps $|C|$ but discards the phase, barely changes one-step error and does not restore rollout spectra: log-spectrum error is $0.0063$--$0.279$ in CNN cells and $1.26$--$1.64$ in FNO cells, the latter $8$--$200\times$ worse than the uncorrected baselines. Complex phase is therefore not a refinement; it carries the correction.
+
+Calibration distribution matters as much for surrogates as for solvers. Transfer correction fitted on surrogate-rollout states improves CNN one-step error by $1.2$--$1.7\times$ and reduces log-spectrum error in two of three CNN cells, but it degrades every FNO rollout spectrum ($1.41$--$1.71$ log-spectrum error versus $0.0070$--$0.202$ at baseline). Reference-state calibration is the only variant that works across all six cells. The reference solver is needed only offline: 50 reference states are generated once for the target regime, after which every deployed surrogate step pays one extra FFT pair.
+
+Fine-tuning on exact data is a weaker use of reference information. On the seed-0 CNN cells, 25 exact samples move one-step error from $2.43\times10^{-3}$ to $2.16\times10^{-3}$ (spectral) and from $1.85\times10^{-2}$ to $5.61\times10^{-3}$ (upwind), but worsen rollout error from $5.45\times10^{-2}$ to $7.17\times10^{-2}$ and from $8.52\times10^{-2}$ to $1.78\times10^{-1}$. Transfer correction in the same seed-0 cells gives rollout errors of $9.96\times10^{-3}$ and $9.32\times10^{-2}$ and log-spectrum errors of $9.5\times10^{-5}$ and $5.20\times10^{-3}$, below both the uncorrected and fine-tuned networks. Changing the weights on a few exact samples can improve one-step fit, but it does not buy the spectral correction that a post-step multiplier delivers.
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llccccc}
+\toprule
+Arch. & Corpus & \multicolumn{2}{c}{One-step} & \multicolumn{2}{c}{Rollout-200} & Gain-only \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(l){7-7}
+ & & None & Transfer & None & Transfer & log-spec \\
+\midrule
+CNN & spectral & $2.22\times10^{-3}$ & $5.76\times10^{-4}$ & $4.02\times10^{-2}$ & $8.21\times10^{-3}$ & $6.29\times10^{-3}$ \\
+CNN & upwind & $2.00\times10^{-2}$ & $3.17\times10^{-3}$ & $5.85\times10^{-2}$ & $9.25\times10^{-2}$ & $2.79\times10^{-1}$ \\
+CNN & centered & $3.99\times10^{-3}$ & $5.09\times10^{-4}$ & $4.32\times10^{-2}$ & $9.65\times10^{-3}$ & $7.00\times10^{-2}$ \\
+FNO & spectral & $1.73\times10^{-4}$ & $7.50\times10^{-5}$ & $3.99\times10^{-2}$ & $1.48\times10^{-2}$ & $1.39$ \\
+FNO & upwind & $1.53\times10^{-2}$ & $1.95\times10^{-4}$ & $4.18\times10^{-2}$ & $3.83\times10^{-2}$ & $1.64$ \\
+FNO & centered & $2.35\times10^{-3}$ & $6.30\times10^{-5}$ & $3.53\times10^{-2}$ & $1.25\times10^{-2}$ & $1.26$ \\
+\bottomrule
+\end{tabular}
+\caption{Neural surrogates on forced Burgers, means over two seeds. ``Transfer'' uses reference-state calibration; baseline log-spectrum errors are $0.013$--$0.219$ for CNN and $0.0070$--$0.202$ for FNO. Gain-only correction uses operator-rollout calibration, preserves only $|C|$, and the column reports its log-spectrum error; transfer log-spectrum errors are at most $0.011$ in all six cells. Jacobian-probe correction is not in the table: it explodes in all twelve networks (Section~\ref{sec:surrogates}).}
+\label{tab:surrogates}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{../results/figs/fig_probe_transfer.pdf}
+\caption{Why Jacobian probing fails on nonlinear surrogates. Magnitude $|C(k)|$ of the fitted correction for the seed-0 CNN and FNO trained on upwind Burgers. The transfer regression (solid, 50 rollout states) stays near identity at low modes where the surrogate is accurate, then adapts at high modes. The Jacobian-probe fit (dashed, 10 base states, gain cap 2) saturates the cap over most low modes and oscillates, which causes the explosions in Section~\ref{sec:surrogates}.}
+\label{fig:probe_transfer}
+\end{figure*}
+
+\subsection{Robustness and Failure Boundaries}
+\label{sec:robustness}
+
+Ablations on the Burgers upwind operator (FD solver, CNN, FNO) support the default hyperparameters but also expose the limits of diagonal correction. Results change little for $\lambda_{\mathrm{rel}}\in[10^{-4},10^{-2}]$, cap $\kappa\in[1.5,100]$, and $\rho_{\min}\in[0,0.99]$; the ridge has a visible effect only at $\lambda_{\mathrm{rel}}\ge0.1$, as expected from Equation~\eqref{eq:transfer}. Increasing $n_{\mathrm{cal}}$ from 5 to 200 improves the FD solver monotonically (one-step error $1.45\times10^{-3}$ to $1.20\times10^{-3}$, log-spectrum $0.107$ to $0.081$), changes the CNN little (one-step error $1.55\times10^{-2}$ to $1.56\times10^{-2}$; log-spectrum $0.267$ to $0.267$), but worsens the FNO rollout when calibration states come from the FNO's own drifting rollout (rollout error $6.3\times10^{-2}$ at 5 states to $0.29$ at 200; log-spectrum $1.54$ to $1.86$). More operator-rollout states amplify the wrong distribution. Polar smoothing with a window of 5 degrades FD and FNO rollouts (FD: $2.7\times10^{-3}\to7.4\times10^{-2}$; FNO: $9.6\times10^{-2}\to0.37$) and raises log-spectrum error for CNN and FNO; we use no smoothing.
+
+Distribution shift is the clearest deployment failure. We fit the upwind FD and CNN corrections at forcing $f$ and deploy at $1.5f$, and vice versa. From $f$ to $1.5f$, the FD correction gives only a marginal gain (one-step $9.7\times10^{-3}\to8.8\times10^{-3}$, rollout $0.181\to0.178$, log-spectrum $0.748\to0.560$) while the CNN rollout is already divergent ($1.9\times10^{2}$) and barely changes. In the reverse direction the correction actively hurts: FD rollout error rises from $2.56\times10^{-2}$ to $0.210$ and log-spectrum from $0.226$ to $0.670$; CNN rollout rises from $4.3\times10^{-2}$ to $0.375$ and log-spectrum from $0.227$ to $0.593$. A corrector calibrated on one forcing regime does not transfer to another. Recalibration on 50 reference states restores the gains at negligible offline cost, so the deployment protocol is per-regime calibration rather than a universal correction.
+
+The low-viscosity coarse-grid failure in Table~\ref{tab:fd} has a second cause beyond calibration. When the deployed operator has already extinguished a mode and the reference retains energy there (or vice versa), a multiplicative diagonal multiplier can only rescale the operator's output spectrum; it cannot create missing mode content. The oracle diagonal fit confirms this: at $\nu=0.01$, $N=64$, upwind, even a correction fitted on held states fails to beat the uncorrected rollout. Coherence gating correctly leaves such modes near identity, which makes the correction safe rather than invasive, but it also means that additive or state-conditioned residual corrections are needed to go beyond the diagonal ceiling. The same dead-mode effect explains the residual log-spectrum error in upwind KS.
+
+\subsection{Cost}
+
+The correction itself is cheap. At batch 16 and $N=128$, one FFT pair costs $0.029$ ms, compared with $1.13$ ms for CNN inference and $2.63$ ms for FNO inference, an overhead of $2.6\%$ and $1.1\%$ respectively. Structurally, one macro-step of spectral RK4 Burgers uses roughly 360 transforms (about six per right-hand-side evaluation, four stages, 15 substeps), RHS-level correction uses about 120 (one FFT pair per stage), and post-step correction uses two. These counts motivate a solver-side speedup in compiled code, but our NumPy prototype at $N\le128$ does not demonstrate it: Python overhead dominates, and FD with RHS correction can be slower and less accurate than the spectral reference at the same $N$ (for example, $N=128$: spectral 50-step error $2.0\times10^{-3}$ at $6.3$ ms versus FD+RHS $2.9\times10^{-3}$ at $7.9$ ms). We therefore claim a low correction overhead for surrogates and a structural transform advantage for solvers, not a wall-clock solver speedup without a compiled implementation.
+
+\section{Related Work}
+
+\textbf{Learning PDE operators.}
+Physics-informed networks and operator learners approximate PDE solution maps from data or residual losses \citep{raissi2019physics,karniadakis2021physics,li2021fourier,lu2021learning,lu2021deepxde,pfaff2021meshgraphnets,hao2023gnot,kovachki2023neural}. Benchmarks standardise evaluation \citep{rasp2020weatherbench,takamoto2022pdebench,ohana2024well,rasp2024weatherbench}, and large-scale weather and climate models show the practical payoff of learned operators \citep{rasp2021data,watsonparris2022climatebench,bi2023accurate,lam2023learning,kochkov2024neural,price2025probabilistic}. The same flexibility makes surrogates inherit spectral bias and training-scheme artefacts \citep{basri2019convergence,rahaman2019spectral,xu2020frequency}; \citet{patel2026symbol} measured the inherited numerical symbol but did not correct it. Our corrector is complementary to operator architectures and benchmarks: it wraps an existing operator post hoc and does not retrain it.
+
+\textbf{Learned discretisations and closures.}
+Data-driven discretisations learn stencils or corrections inside a solver \citep{barsinai2019learning,um2020solver,kochkov2021mlcfd,list2022learned}, while turbulence and climate closures learn unresolved terms or parameterisations \citep{ling2016reynolds,duraisamy2019turbulence,gagne2020machine,yuval2020stable,beck2021perspective,frezat2022posteriori}, and hybrid methods blend learned and classical relaxation steps \citep{zhang2024blending}. Those approaches change the update or its unresolved physics and require training on the target distribution. Our transfer fit is scheme-agnostic and can be attached to an already-trained surrogate or an existing finite-difference solver; it identifies a complex per-mode multiplier, not a scheme or a physical closure.
+
+\textbf{Numerical error analysis, correction, and reliability.}
+Modified-equation and von Neumann analyses connect a scheme's complex symbol to its dissipation and dispersion \citep{vonneumann1950method,hirt1968heuristic,warming1974modified,trefethen1982group}, and finite-difference and spectral methods provide the schemes we correct \citep{crank1947practical,lax1956survey,lax1960systems,jiang1996efficient,trefethen2000spectral,leveque2002finite}. Classical error control uses Richardson extrapolation and deferred correction \citep{richardson1927deferred,pereyra1967iterated,dutt2000spectral}, a posteriori error estimation \citep{babuska1978error,ainsworth1997posteriori}, spectral filters \citep{gottlieb1997gibbs,hou2007computing}, and exponential or implicit--explicit (IMEX) integrators \citep{ascher1995implicit,cox2002exponential,kassam2005fourth}. Data assimilation adds nudging or state-dependent corrections \citep[see, e.g.,][]{evensen1994sequential,azouani2014continuous}. Our post-step and RHS-level forms are spectral filters and modified-equation terms in this lineage, but their coefficients are fitted from black-box state--output pairs against a trusted reference. Integrating scientific knowledge with machine learning and quantifying its uncertainty are active concerns \citep{willard2022integrating,psaros2023uncertainty,wang2023scientific}; our experiments show that a fitted corrector is reliable only within its calibration regime, consistent with the broader lesson that data-driven PDE components require explicit distribution-shift and a posteriori checks.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We showed that the discretization error of a deployed numerical solver or neural surrogate can be cancelled as a Fourier-symbol correction fitted against a trusted reference, without scheme identification or retraining. The main conceptual distinction is between an infinitesimal Jacobian probe and the finite-amplitude transfer on realised states: the former is the natural continuation of symbol diagnostics but fails for nonlinear operators, while a regularised, coherence-gated complex transfer fit works across solvers, surrogate architectures, and PDE families. Its phase is essential, reference-state calibration is the stable deployment protocol, and the same fitted spectrum can act after a step or inside a solver's right-hand side as a modified-equation term.
+
+The limitations are equally informative. A diagonal multiplier cannot restore mode content that the deployed operator has destroyed, so low-viscosity coarse grids and dead high modes remain outside its reach; the oracle diagonal fit shows that this is a representational ceiling, not a tuning issue. Calibration does not transfer across forcing regimes, and chaotic pointwise rollouts can worsen even when the spectrum is repaired. These findings point to state-conditioned or additive residual correctors, multi-operator calibration, and per-regime recalibration as next steps.
+
+More broadly, the results reframe how learned PDE surrogates should be evaluated. Fidelity to the training solver is not fidelity to the PDE: the training solver's symbol is part of what the surrogate has learned, and it can be measured and corrected separately from the network. Making that correction explicit turns discretization bias from an implicit property of the data into an auditable, low-cost component of the simulation pipeline.
+
+\section*{Use of AI}
+
+Artificial intelligence (AI) assistants were used to draft and edit code and prose. All experiments, numerical results, and references were checked and verified by the authors against the raw data.
+
+\bibliographystyle{named}
+\bibliography{references}
+
+\end{document}

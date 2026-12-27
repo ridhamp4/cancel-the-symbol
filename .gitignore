@@ -4,3 +4,9 @@ __pycache__/
 results/corpus_*.npz
 results/*.log
 FormattingGuidelines-IJCAI-27(1).zip
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.synctex.gz
