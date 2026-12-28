@@ -1,0 +1,3 @@
+section,arch,corpus,seed,method,corr_1step,roll200,logspec,finite
+ks_scope,cnn,upwind_fd,0,none,0.0036133017091054985,0.328322763787436,5.334023625906322,True
+ks_scope,cnn,upwind_fd,0,transfer_ref,0.0011313258587458226,0.23722627120731407,5.515048296746278,True

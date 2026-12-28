@@ -1,0 +1,11 @@
+system,comparison,metric,value
+burgers,N128_vs_N256_one_step,relative_diff,0.0018657451453808213
+burgers,dt_vs_dt_half_one_step,relative_diff,2.5516673438996386e-16
+burgers,N128_vs_N256_100step_E,rel_diff_mean_E,1.4592704419662905e-06
+burgers,N128_vs_N256_100step_diss,rel_diff_mean_diss,2.8975985220479133e-05
+ks,N128_vs_N192_one_step,relative_diff,5.915061512729351e-16
+ks,dt_vs_dt_half_one_step,relative_diff,1.8829935664690212e-08
+ks,N128_vs_N192_100step_E,rel_diff_mean_E,2.033630856108734e-14
+ks,N128_vs_N192_100step_diss,rel_diff_mean_diss,2.579248526530645e-14
+ns2d,N32_vs_N48_one_step,relative_diff,0.0004678298541878755
+ns2d,dt_vs_dt_half_one_step,relative_diff,0.0

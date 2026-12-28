@@ -225,3 +225,86 @@ class AdvDiff2D:
             k1 = rhs(v); k2 = rhs(v + 0.5 * dt * k1); k3 = rhs(v + 0.5 * dt * k2); k4 = rhs(v + dt * k3)
             v = v + dt * (k1 + 2 * k2 + 2 * k3 + k4) / 6
         return v
+
+
+# ---------------- 2D forced Navier-Stokes (vorticity) ----------------
+
+class NavierStokes2D:
+    """2D forced incompressible Navier-Stokes in vorticity form
+        w_t + u . grad w = nu lap(w) + f,   u = (-psi_y, psi_x),
+        -lap(psi) = w
+    on [0,2pi)^2.  kind='spectral' is dealiased pseudo-spectral RK4;
+    kind='upwind'/'centered' uses finite-difference advection/diffusion
+    with the same macro-step and RK4 substeps (spectral Poisson inversion).
+    """
+    def __init__(self, n=32, nu=0.01, dt_step=0.05, sub=20, kind="spectral",
+                 forcing_amp=0.3, drag=0.0):
+        self.n, self.nu, self.dt_step, self.sub, self.kind = n, nu, dt_step, sub, kind
+        self.drag = drag
+        self.dx = 2 * np.pi / n
+        k = np.fft.fftfreq(n, d=1.0 / n)
+        self.KX, self.KY = np.meshgrid(k, k, indexing="ij")
+        self.K2 = self.KX ** 2 + self.KY ** 2
+        self.K2_safe = np.where(self.K2 == 0, 1.0, self.K2)
+        self.mask = ((np.abs(self.KX) <= n // 3) & (np.abs(self.KY) <= n // 3))
+        self.mask = self.mask.astype(float)
+        x = np.linspace(0, 2 * np.pi, n, endpoint=False)
+        X, Y = np.meshgrid(x, x, indexing="ij")
+        # low-mode zero-mean vorticity forcing
+        self.f = forcing_amp * (np.sin(X) + np.sin(2 * Y) + 0.5 * np.cos(X + Y))
+        self.f_hat = np.fft.fft2(self.f)
+
+    def _vel_hat(self, Wh):
+        # -laplacian(psi) = w  =>  psi_hat = -w_hat / |k|^2
+        psi = -Wh / self.K2_safe
+        psi_hat = np.where(self.K2 > 0, psi, 0.0)
+        uh = -1j * self.KY * psi_hat
+        vh = 1j * self.KX * psi_hat
+        return uh, vh
+
+    def rhs(self, w):
+        Wh = np.fft.fft2(np.real(w), axes=(-2, -1))
+        uh, vh = self._vel_hat(Wh)
+        if self.kind == "spectral":
+            Wh_m = Wh * self.mask
+            uh, vh = self._vel_hat(Wh_m)
+            u = np.real(np.fft.ifft2(uh, axes=(-2, -1)))
+            v = np.real(np.fft.ifft2(vh, axes=(-2, -1)))
+            wx = np.real(np.fft.ifft2(1j * self.KX * Wh_m, axes=(-2, -1)))
+            wy = np.real(np.fft.ifft2(1j * self.KY * Wh_m, axes=(-2, -1)))
+            adv_hat = np.fft.fft2(u * wx + v * wy, axes=(-2, -1)) * self.mask
+            conv = np.real(np.fft.ifft2(adv_hat, axes=(-2, -1)))
+            diff = np.real(np.fft.ifft2(-(self.nu * self.K2 + self.drag) * Wh_m, axes=(-2, -1)))
+            return -conv + diff + self.f
+        u = np.real(np.fft.ifft2(uh, axes=(-2, -1)))
+        v = np.real(np.fft.ifft2(vh, axes=(-2, -1)))
+        if self.kind == "upwind":
+            wx = np.where(u > 0, (w - np.roll(w, 1, -2)) / self.dx,
+                          (np.roll(w, -1, -2) - w) / self.dx)
+            wy = np.where(v > 0, (w - np.roll(w, 1, -1)) / self.dx,
+                          (np.roll(w, -1, -1) - w) / self.dx)
+        else:
+            wx = (np.roll(w, -1, -2) - np.roll(w, 1, -2)) / (2 * self.dx)
+            wy = (np.roll(w, -1, -1) - np.roll(w, 1, -1)) / (2 * self.dx)
+        conv = u * wx + v * wy
+        lap = (np.roll(w, 1, -2) + np.roll(w, -1, -2) +
+               np.roll(w, 1, -1) + np.roll(w, -1, -1) - 4 * w) / self.dx ** 2
+        return -conv + self.nu * lap - self.drag * w + self.f
+
+    def step(self, w):
+        dt = self.dt_step / self.sub
+        v = np.array(w, dtype=float)
+        for _ in range(self.sub):
+            k1 = self.rhs(v); k2 = self.rhs(v + 0.5 * dt * k1)
+            k3 = self.rhs(v + 0.5 * dt * k2); k4 = self.rhs(v + dt * k3)
+            v = v + dt * (k1 + 2 * k2 + 2 * k3 + k4) / 6
+        return v
+
+    def rollout(self, w0, n_steps, warmup=0):
+        w = np.array(w0, dtype=float)
+        for _ in range(warmup):
+            w = self.step(w)
+        traj = []
+        for _ in range(n_steps):
+            w = self.step(w); traj.append(w.copy())
+        return np.array(traj)

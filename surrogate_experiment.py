@@ -13,7 +13,7 @@ import torch.nn as nn
 from corrector import ensemble_wiener, apply_correction
 from solvers import BurgersSolver
 
-torch.set_num_threads(6)
+torch.set_num_threads(1)
 rng = np.random.default_rng(0)
 N, M_SUB, NU, WARM = 128, 15, 0.04, 1000
 

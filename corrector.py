@@ -142,56 +142,129 @@ def wiener_correction(G_meas, G_exact, lam_rel=1e-3, cap=8.0, smooth=1):
 
 
 def transfer_correction(op, ref, states, lam_rel=1e-3, cap=3.0, coh_min=0.5,
-                        gain_only=False, smooth=1):
+                        gain_only=False, smooth=1, phase_only=False,
+                        ridge=True, gate=True, use_cap=True,
+                        energy_rel=1e-12, return_components=False):
     """Distribution-regression (statistical transfer function) corrector.
 
     Fits, per Fourier mode, the complex LS multiplier mapping op's output
     spectrum to ref's output spectrum over *real* states:
         C(k) = (sum conj(Yop)Yref + lam) / (sum |Yop|^2 + lam),
     lam per-mode (lam_rel * sum|Yref|^2) shrinking toward C=1, further
-    shrunk by per-mode correlation coh(k) between the two outputs.
+    shrunk by per-mode coherence coh(k) between the two outputs.
 
-    Use this (not the Jacobian-diagonal probe) for nonlinear operators:
-    a nonlinear op's finite-amplitude per-mode transfer on realised
-    states differs from its infinitesimal diagonal Jacobian response,
-    because mode content arrives via coupling.  Returns (C, coh).
+    Dead-mode convention: a mode is active only if its calibration energy is
+    at least ``energy_rel`` times the largest modal energy.  If the operator
+    is inactive the mode is left at C=1 (missing content cannot be restored);
+    if only the reference is inactive, C=0 (suppress spurious operator
+    content); if both are inactive, C=1.  This also defines all zero-denominator
+    cases so coherence never divides by zero.
     """
     Yo = np.fft.rfft(op(states), axis=-1)
     Yr = np.fft.rfft(ref(states), axis=-1)
     num = np.sum(np.conj(Yo) * Yr, axis=0)
     den_o = np.sum(np.abs(Yo) ** 2, axis=0)
     den_r = np.sum(np.abs(Yr) ** 2, axis=0)
-    lam = lam_rel * den_r
-    C = (num + lam) / (den_o + lam)
+    e_floor = max(1e-30, energy_rel * max(float(den_o.max()), float(den_r.max())))
+    active_o = den_o >= e_floor
+    active_r = den_r >= e_floor
+    lam = lam_rel * den_r if ridge else np.zeros_like(den_r)
+    C_ls = (num + lam) / (den_o + lam + 1e-300)
     coh = np.abs(num) / np.sqrt(np.maximum(den_o * den_r, 1e-300))
-    w = np.clip((coh - coh_min) / max(1.0 - coh_min, 1e-9), 0, 1)
-    C = 1.0 + w * (C - 1.0)
+    coh = np.where(active_o & active_r, coh, 0.0)
+    if gate:
+        w = np.clip((coh - coh_min) / max(1.0 - coh_min, 1e-9), 0, 1)
+    else:
+        w = np.ones_like(coh)
+    C = 1.0 + w * (C_ls - 1.0)
     if smooth > 1:
         C = _smooth_polar(C, smooth)
     if gain_only:
         C = np.abs(C) + 0j
-    mag = np.abs(C)
-    C = np.where(mag > cap, C * cap / np.maximum(mag, 1e-30), C)
+    elif phase_only:
+        mag = np.abs(C)
+        C = np.where(mag > 1e-30, C / np.maximum(mag, 1e-30), 1.0 + 0j)
+    if use_cap:
+        mag = np.abs(C)
+        C = np.where(mag > cap, C * cap / np.maximum(mag, 1e-30), C)
     C[0] = 1.0
+    if len(C) > 1:
+        N = 2 * (len(C) - 1)
+        if N % 2 == 0:
+            C[-1] = np.real(C[-1])
+    if gate:
+        C = np.where(active_o, C, 1.0 + 0j)
+        C = np.where(active_o & ~active_r, 0.0 + 0j, C)
+        C[0] = 1.0
+    if return_components:
+        return C, coh, dict(num=num, den_o=den_o, den_r=den_r, w=w,
+                            active_o=active_o, active_r=active_r, C_ls=C_ls)
     return C, coh
 
 
-def transfer_correction_2d(op, ref, states, lam_rel=1e-3, cap=3.0, coh_min=0.5):
-    """2D version: states (B,Nx,Ny), rfft2 over last two axes."""
+def transfer_correction_2d(op, ref, states, lam_rel=1e-3, cap=3.0, coh_min=0.5,
+                           ridge=True, gate=True, use_cap=True,
+                           energy_rel=1e-12, return_components=False):
+    """2D version: states (B,Nx,Ny), rfft2 over last two axes.
+
+    Same dead-mode convention as the 1D fit: negligible-energy modes are left
+    at 1 unless the operator carries energy where the reference has none, in
+    which case they are damped to 0.
+    """
     Yo = np.fft.rfft2(op(states), axes=(-2, -1))
     Yr = np.fft.rfft2(ref(states), axes=(-2, -1))
     num = np.sum(np.conj(Yo) * Yr, axis=0)
     den_o = np.sum(np.abs(Yo) ** 2, axis=0)
     den_r = np.sum(np.abs(Yr) ** 2, axis=0)
-    lam = lam_rel * den_r
-    C = (num + lam) / (den_o + lam)
+    e_floor = max(1e-30, energy_rel * max(float(den_o.max()), float(den_r.max())))
+    active_o = den_o >= e_floor
+    active_r = den_r >= e_floor
+    lam = lam_rel * den_r if ridge else np.zeros_like(den_r)
+    C_ls = (num + lam) / (den_o + lam + 1e-300)
     coh = np.abs(num) / np.sqrt(np.maximum(den_o * den_r, 1e-300))
-    w = np.clip((coh - coh_min) / max(1.0 - coh_min, 1e-9), 0, 1)
-    C = 1.0 + w * (C - 1.0)
-    mag = np.abs(C)
-    C = np.where(mag > cap, C * cap / np.maximum(mag, 1e-30), C)
+    coh = np.where(active_o & active_r, coh, 0.0)
+    if gate:
+        w = np.clip((coh - coh_min) / max(1.0 - coh_min, 1e-9), 0, 1)
+    else:
+        w = np.ones_like(coh)
+    C = 1.0 + w * (C_ls - 1.0)
+    if use_cap:
+        mag = np.abs(C)
+        C = np.where(mag > cap, C * cap / np.maximum(mag, 1e-30), C)
     C[0, 0] = 1.0
+    if gate:
+        C = np.where(active_o, C, 1.0 + 0j)
+        C = np.where(active_o & ~active_r, 0.0 + 0j, C)
+        C[0, 0] = 1.0
+    if return_components:
+        return C, coh, dict(num=num, den_o=den_o, den_r=den_r, w=w,
+                            active_o=active_o, active_r=active_r, C_ls=C_ls)
     return C, coh
+
+
+def log_multiplier(C, dt, mag_floor=1e-8):
+    """Continuous-branch A(k) = log C(k) / dt for RHS correction.
+
+    Modes with |C| below ``mag_floor`` are left at the identity (no log of
+    zero); the phase is unwrapped across k to avoid branch jumps, and the
+    zero/Nyquist modes are kept real so the physical RHS stays real.
+    """
+    C = np.array(C, dtype=complex, copy=True)
+    mag = np.abs(C)
+    dead = mag < mag_floor
+    C[dead] = 1.0 + 0j
+    C[0] = 1.0
+    # All grids in this work have even N, so the last rfft entry is the
+    # Nyquist mode: its multiplier and log-multiplier must be real so the
+    # corrected physical field stays real (conjugate symmetry is automatic
+    # for the retained half-spectrum through irfft).
+    C[-1] = complex(np.real(C[-1]), 0.0)
+    phase = np.unwrap(np.angle(C))
+    logmag = np.log(np.maximum(np.abs(C), mag_floor))
+    A = (logmag + 1j * phase) / dt
+    A[0] = 0.0
+    A[-1] = complex(np.real(A[-1]), 0.0)
+    return A
 
 
 def apply_correction_2d(op, C):

@@ -15,7 +15,8 @@ from matplotlib.lines import Line2D
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from corrector import (transfer_correction, apply_correction,
                        probe_symbols_per_base, ensemble_wiener,
-                       transfer_correction_2d, apply_correction_2d)
+                       transfer_correction_2d, apply_correction_2d,
+                       log_multiplier)
 from solvers import BurgersSolver, KSSolver, AdvDiff2D
 from rhs_correction_test import CorrectedBurgers
 from suite import attractor_states, get_net, get_corpus
@@ -112,9 +113,12 @@ def fig_spectra():
     u0 = (np.sin(spec.x + 7) + 0.5 * np.sin(2 * spec.x + 3))[None, :]
     warm = spec.rollout(u0, 1, warmup=800)[-1]
     fd = BurgersSolver(n=n, nu=nu, convection="upwind")
-    cal = attractor_states(fd.step, warm, 400, 50, stride=4)
+    # Reference-attractor calibration states from a disjoint initial condition.
+    u0c = (np.sin(spec.x + 107) + 0.5 * np.sin(2 * spec.x + 3 + 107))[None, :]
+    trc = spec.rollout(u0c, 400, warmup=800)[:, 0, :]
+    cal = trc[100:300:4][:50]
     C, _ = transfer_correction(fd.step, spec.step, cal, lam_rel=1e-3, cap=3.0)
-    A = np.log(C) / (1.5e-3 * 15)
+    A = log_multiplier(C, 1.5e-3 * 15)
     rhs = CorrectedBurgers(n=n, nu=nu, convection="upwind", A=A)
 
     def roll(op, u, steps=200):
@@ -265,12 +269,13 @@ def fig_probe_vs_transfer():
     for ax, kind, tag in zip(axes, ["cnn", "fno"], ["(a)", "(b)"]):
         net = get_net(kind, "upwind", 0)
         op = op_of(net)
+        # Reference-attractor calibration states, disjoint from held states.
         u = ic_state[:1].copy()
-        for _ in range(50):
-            u = op(u)
+        for _ in range(800):
+            u = spec.step(u)
         cal = []
         for i in range(200):
-            u = op(u)
+            u = spec.step(u)
             if i % 4 == 0:
                 cal.append(u[0].copy())
         cal = np.array(cal)

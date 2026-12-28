@@ -6,11 +6,12 @@ Writes results/<section>.csv and prints tables. Deterministic seeds.
 import os, sys, time, json, csv, copy
 import numpy as np
 import torch
-torch.set_num_threads(6)
+torch.set_num_threads(1)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from corrector import (probe_symbol, wiener_correction, ensemble_wiener,
                        transfer_correction, transfer_correction_2d,
-                       apply_correction, apply_correction_2d, exact_symbol)
+                       apply_correction, apply_correction_2d, exact_symbol,
+                       log_multiplier)
 from solvers import (BurgersSolver, KSSolver, AdvDiff2D, upwind_op, cn_op,
                      lw_op, exact_advection_op, _etdrk4_coeffs)
 from surrogate_experiment import collect, rollout_stats
@@ -172,7 +173,12 @@ def sec_burgers_fd():
                 for sname in ("upwind", "centered"):
                     fd = BurgersSolver(n=n, nu=nu, convection=sname)
                     cal = burgers_calib_states(fd.step, spec.x, 100 + seed, 50)
-                    cal_ref = traj[100:300:4][:50]  # reference-attractor states
+                    # Reference-attractor states from a disjoint initial
+                    # condition (never the held trajectory or rollout ICs).
+                    u0c = (np.sin(spec.x + 100 + seed)
+                           + 0.5 * np.sin(2 * spec.x + 3 + 100 + seed))[None, :]
+                    trc = spec.rollout(u0c, 300, warmup=800)[:, 0, :]
+                    cal_ref = trc[100:300:4][:50]
                     dtm = 1.5e-3 * 15
                     variants = {}
                     variants["none"] = fd.step
@@ -180,9 +186,9 @@ def sec_burgers_fd():
                     variants["post_transfer"] = apply_correction(fd.step, C)
                     C_ref, _ = transfer_correction(fd.step, spec.step, cal_ref, lam_rel=1e-3, cap=3.0)
                     variants["post_transfer_refcal"] = apply_correction(fd.step, C_ref)
-                    A_ref = np.log(C_ref) / dtm
+                    A_ref = log_multiplier(C_ref, dtm)
                     variants["rhs_transfer_refcal"] = CorrectedBurgers(n=n, nu=nu, convection=sname, A=A_ref).step
-                    A = np.log(C) / dtm
+                    A = log_multiplier(C, dtm)
                     variants["rhs_transfer"] = CorrectedBurgers(n=n, nu=nu, convection=sname, A=A).step
                     # probe-based (Jacobian) post-step baseline
                     bases = cal[::5][:10]
@@ -411,7 +417,7 @@ def sec_ks():
         # calibration from fd attractor
         cal = attractor_states(fd.step, warm, 200, 50, stride=4)
         C, coh = transfer_correction(fd.step, spec.step, cal, lam_rel=1e-3, cap=3.0)
-        A = np.log(C) / dtm
+        A = log_multiplier(C, dtm)
         rhs_corr = KSSolver(convection=conv, linear="fd")
         rhs_corr.Lop = rhs_corr.Lop + A
         rhs_corr.coeffs = _etdrk4_coeffs(rhs_corr.Lop, rhs_corr.dt)
@@ -519,7 +525,7 @@ def sec_cost():
         spec_same = BurgersSolver(n=n, nu=nu, convection="spectral")
         C, _ = transfer_correction(fd.step, spec_same.step, cal, lam_rel=1e-3, cap=3.0)
         configs.append((f"fd_upwind_N{n}_post", apply_correction(fd.step, C), 2 * n * np.log2(n)))
-        A = np.log(C) / dtm
+        A = log_multiplier(C, dtm)
         configs.append((f"fd_upwind_N{n}_rhs",
                         CorrectedBurgers(n=n, nu=nu, convection="upwind", A=A).step,
                         120 * n * np.log2(n)))
