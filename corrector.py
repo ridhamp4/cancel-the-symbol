@@ -391,18 +391,19 @@ def apply_increment_correction_2d(op, C):
 
 def two_component_correction_2d(op, ref, states, lam_rel=1e-2, cap=3.0,
                                 anchor=None, energy_rel=1e-12,
+                                feature_scaling=False, orthogonalize=False,
                                 return_components=False):
-    """Two-component 2D correction.
+    """Two-component 2D correction: Yc = Yo + A*U + B*(Yo-U).
 
-    Fits ``Yc = Yo + A*U + B*(Yo-U)`` to ``Yr`` with a joint ridge.  If
-    ``anchor`` is a complex array (typically ``C_delta - 1`` from the
-    increment-domain fit), it is used as the prior ``B0`` on the increment
-    term and the regression fits only the residual correction on top of
-    ``Yo + B0*(Yo-U)``.  This avoids the near-collinearity of ``U`` and
-    ``Yo-U`` when the deployed operator is close to identity.
-
-    Returns ``(A, B, info)`` where deployment uses
-    ``apply_two_component_correction_2d(op, A, B)``.
+    Fits residual ``T = Yr - Yo - B0*(Yo - U)`` on features ``U = F[u]``
+    and ``D = F[op(u)-u]`` with a joint ridge.  If ``anchor`` is a complex
+    array (typically ``C_delta - 1`` from the increment-domain fit), it is
+    used as the prior ``B0`` on the increment term.  The raw design conflates
+    scale imbalance (``||D|| << ||U||`` near identity) with collinearity
+    between ``U`` and ``D``.  ``feature_scaling`` normalises each column to
+    unit batch norm; ``orthogonalize`` additionally Gram--Schmidt
+    orthogonalises the normalised increment feature against the normalised
+    state feature.  Results are mapped back to the same (A, B) deployment.
     """
     U = np.fft.rfft2(states, axes=(-2, -1))
     Yo = np.fft.rfft2(op(states), axes=(-2, -1))
@@ -413,23 +414,69 @@ def two_component_correction_2d(op, ref, states, lam_rel=1e-2, cap=3.0,
     den_u = np.sum(np.abs(U) ** 2, axis=0)
     den_d = np.sum(np.abs(D) ** 2, axis=0)
     cross = np.sum(np.conj(U) * D, axis=0)
-    rhs_u = np.sum(np.conj(U) * T, axis=0)
-    rhs_d = np.sum(np.conj(D) * T, axis=0)
     e_floor = max(1e-30, energy_rel * max(float(den_u.max()), float(den_d.max())))
     active = (den_u + den_d) >= e_floor
-    joint = lam_rel * (den_u + den_d)
-    lam_u = joint + 1e-300
-    lam_d = joint + 1e-300
-    a11 = den_u + lam_u
-    a22 = den_d + lam_d
-    det = a11 * a22 - np.abs(cross) ** 2
-    safe = np.abs(det) > 1e-30
-    dets = np.where(safe, det, 1.0)
-    A = (rhs_u * a22 - cross * rhs_d) / dets
-    dB = (a11 * rhs_d - np.conj(cross) * rhs_u) / dets
-    inactive = (~active) | (~safe)
-    A = np.where(inactive, 0.0 + 0j, A)
-    dB = np.where(inactive, 0.0 + 0j, dB)
+    raw_lam = lam_rel * (den_u + den_d) + 1e-300
+    a11r, a22r = den_u + raw_lam, den_d + raw_lam
+    detr = a11r * a22r - np.abs(cross) ** 2
+    discr = np.sqrt(np.maximum((a11r - a22r) ** 2 + 4 * np.abs(cross) ** 2, 0))
+    cond_raw = np.where(detr > 1e-30,
+                        (a11r + a22r + discr) / np.maximum(a11r + a22r - discr, 1e-300),
+                        np.inf)
+    su = np.sqrt(np.maximum(den_u, 0.0))
+    sd = np.sqrt(np.maximum(den_d, 0.0))
+    safe_u = den_u > e_floor * 1e-12
+    safe_d = den_d > e_floor * 1e-12
+    if not (feature_scaling or orthogonalize):
+        rhs_u = np.sum(np.conj(U) * T, axis=0)
+        rhs_d = np.sum(np.conj(D) * T, axis=0)
+        safe = np.abs(detr) > 1e-30
+        dets = np.where(safe, detr, 1.0)
+        A = (rhs_u * a22r - cross * rhs_d) / dets
+        dB = (a11r * rhs_d - np.conj(cross) * rhs_u) / dets
+        cond = cond_raw
+        bad = (~active) | (~safe)
+    else:
+        u1 = np.where(su > 0, U / np.maximum(su, 1e-300), 0.0 + 0j)
+        d1 = np.where(sd > 0, D / np.maximum(sd, 1e-300), 0.0 + 0j)
+        c = np.sum(np.conj(u1) * d1, axis=0)
+        # scale-free collinearity condition number after column normalisation
+        cond_scaled = (1.0 + lam_rel + np.abs(c)) / np.maximum(1.0 + lam_rel - np.abs(c), 1e-300)
+        if orthogonalize:
+            d2 = d1 - c[None, :, :] * u1
+            nd2 = np.sqrt(np.maximum(np.sum(np.abs(d2) ** 2, axis=0), 0.0))
+            d2 = np.where(nd2[None, :, :] > 1e-12,
+                          d2 / np.maximum(nd2[None, :, :], 1e-300), 0.0 + 0j)
+            # Normalise u1 again in case den_u is zero for a mode.
+            nd1 = np.sqrt(np.maximum(np.sum(np.abs(u1) ** 2, axis=0), 0.0))
+            rhs1 = np.sum(np.conj(u1) * T, axis=0)
+            rhs2 = np.sum(np.conj(d2) * T, axis=0)
+            a1 = rhs1 / (np.maximum(nd1 ** 2, 0.0) + lam_rel + 1e-300)
+            a2 = rhs2 / (np.maximum(nd2 ** 2, 0.0) + lam_rel + 1e-300)
+            inv_su = np.where(su > 0, 1.0 / np.maximum(su, 1e-300), 0.0)
+            inv_sd = np.where(sd > 0, 1.0 / np.maximum(sd, 1e-300), 0.0)
+            inv_n2 = np.where(nd2 > 0, 1.0 / np.maximum(nd2, 1e-300), 0.0)
+            A = a1 * inv_su - a2 * c * inv_su * inv_n2
+            dB = a2 * inv_sd * inv_n2
+            cond = np.where(active & (nd2 > 1e-12), 1.0, np.nan)
+        else:
+            rhs_u = np.sum(np.conj(u1) * T, axis=0)
+            rhs_d = np.sum(np.conj(d1) * T, axis=0)
+            a11 = 1.0 + lam_rel
+            a22 = 1.0 + lam_rel
+            det = a11 * a22 - np.abs(c) ** 2
+            safe = np.abs(det) > 1e-30
+            dets = np.where(safe, det, 1.0)
+            a1 = (rhs_u * a22 - c * rhs_d) / dets
+            a2 = (a11 * rhs_d - np.conj(c) * rhs_u) / dets
+            A = np.where(su > 0, a1 / np.maximum(su, 1e-300), 0.0)
+            dB = np.where(sd > 0, a2 / np.maximum(sd, 1e-300), 0.0)
+            cond = cond_scaled
+            bad = (~active) | (~safe)
+        if orthogonalize:
+            bad = (~active) | (~safe_u) | (~safe_d)
+    A = np.where(bad, 0.0 + 0j, A)
+    dB = np.where(bad, 0.0 + 0j, dB)
     B = B0 + dB
     if cap:
         magA = np.abs(A)
@@ -438,7 +485,11 @@ def two_component_correction_2d(op, ref, states, lam_rel=1e-2, cap=3.0,
         B = np.where(magB > cap, B * cap / np.maximum(magB, 1e-30), B)
     A[0, 0] = 0.0
     B[0, 0] = 0.0
-    info = dict(den_u=den_u, den_d=den_d, active=active, det=det)
+    info = dict(den_u=den_u, den_d=den_d, cross=cross, active=active, cond=cond,
+                cond_raw=cond_raw, cond_scaled=(1.0 + lam_rel + np.abs(cross) /
+                np.maximum(np.sqrt(np.maximum(den_u * den_d, 1e-300)), 1e-300)) /
+                np.maximum(1.0 + lam_rel - np.abs(cross) /
+                np.maximum(np.sqrt(np.maximum(den_u * den_d, 1e-300)), 1e-300), 1e-300))
     if return_components:
         return A, B, info
     return A, B
@@ -452,4 +503,115 @@ def apply_two_component_correction_2d(op, A, B):
         Yo = np.fft.rfft2(y, axes=(-2, -1))
         Yc = Yo + A * U + B * (Yo - U)
         return np.fft.irfft2(Yc, s=y.shape[-2:], axes=(-2, -1))
+    return corrected
+
+
+def two_component_correction(op, ref, states, lam_rel=1e-2, cap=3.0,
+                             anchor=None, energy_rel=1e-12,
+                             feature_scaling=False, orthogonalize=False,
+                             return_components=False):
+    """Two-component 1D correction: Yc = Yo + A*U + B*(Yo-U).
+
+    Fits residual ``T = Yr - Yo - B0*(Yo - U)`` on features ``U = F[u]``
+    and ``D = F[op(u)-u]``.  With ``feature_scaling=True`` each feature
+    column is normalised before the ridge solve, removing scale imbalance
+    between the O(1) state and the O(T) increment.  With
+    ``orthogonalize=True`` the normalised increment feature is additionally
+    Gram--Schmidt orthogonalised against the normalised state feature,
+    removing collinearity; results are mapped back to the (A, B) basis.
+    """
+    U = np.fft.rfft(states, axis=-1)
+    Yo = np.fft.rfft(op(states), axis=-1)
+    Yr = np.fft.rfft(ref(states), axis=-1)
+    D = Yo - U
+    B0 = np.zeros(U.shape[1:], dtype=complex) if anchor is None else np.asarray(anchor)
+    T = Yr - Yo - B0 * D
+    den_u = np.sum(np.abs(U) ** 2, axis=0)
+    den_d = np.sum(np.abs(D) ** 2, axis=0)
+    su = np.sqrt(np.maximum(den_u, 0.0))
+    sd = np.sqrt(np.maximum(den_d, 0.0))
+    e_floor = max(1e-30, energy_rel * max(float(den_u.max()), float(den_d.max())))
+    active = (den_u + den_d) >= e_floor
+    safe_u = den_u > e_floor * 1e-12
+    safe_d = den_d > e_floor * 1e-12
+    if not (feature_scaling or orthogonalize):
+        cross = np.sum(np.conj(U) * D, axis=0)
+        rhs_u = np.sum(np.conj(U) * T, axis=0)
+        rhs_d = np.sum(np.conj(D) * T, axis=0)
+        joint = lam_rel * (den_u + den_d) + 1e-300
+        a11 = den_u + joint
+        a22 = den_d + joint
+        det = a11 * a22 - np.abs(cross) ** 2
+        safe = np.abs(det) > 1e-30
+        dets = np.where(safe, det, 1.0)
+        A = (rhs_u * a22 - cross * rhs_d) / dets
+        dB = (a11 * rhs_d - np.conj(cross) * rhs_u) / dets
+        inactive = (~active) | (~safe)
+        A = np.where(inactive, 0.0 + 0j, A)
+        dB = np.where(inactive, 0.0 + 0j, dB)
+        cond = np.where(safe, (a11 + a22 + np.sqrt(np.maximum((a11 - a22) ** 2 + 4 * np.abs(cross) ** 2, 0))) /
+                        np.maximum(a11 + a22 - np.sqrt(np.maximum((a11 - a22) ** 2 + 4 * np.abs(cross) ** 2, 0)), 1e-300), np.inf)
+    else:
+        # Normalised feature columns: unit batch norm.
+        u1 = np.where(su > 0, U / np.maximum(su, 1e-300), 0.0 + 0j)
+        d1 = np.where(sd > 0, D / np.maximum(sd, 1e-300), 0.0 + 0j)
+        if orthogonalize:
+            c = np.sum(np.conj(u1) * d1, axis=0)
+            d2 = d1 - c[None, :] * u1
+            nd2 = np.sqrt(np.maximum(np.sum(np.abs(d2) ** 2, axis=0), 0.0))
+            d2 = np.where(nd2[None, :] > 1e-12, d2 / np.maximum(nd2[None, :], 1e-300), 0.0 + 0j)
+            # Orthogonal unit columns (up to numerical rounding).
+            den1 = np.sum(np.abs(u1) ** 2, axis=0)
+            den2 = np.sum(np.abs(d2) ** 2, axis=0)
+            rhs1 = np.sum(np.conj(u1) * T, axis=0)
+            rhs2 = np.sum(np.conj(d2) * T, axis=0)
+            a1 = rhs1 / (den1 + lam_rel + 1e-300)
+            a2 = rhs2 / (den2 + lam_rel + 1e-300)
+            inv_su = np.where(su > 0, 1.0 / np.maximum(su, 1e-300), 0.0)
+            inv_sd = np.where(sd > 0, 1.0 / np.maximum(sd, 1e-300), 0.0)
+            inv_nd2 = np.where(nd2 > 0, 1.0 / np.maximum(nd2, 1e-300), 0.0)
+            A = a1 * inv_su - a2 * c * inv_su * inv_nd2
+            dB = a2 * inv_sd * inv_nd2
+            # Scaled/orthogonalised design is diagonal by construction.
+            cond = np.ones_like(den_u)
+        else:
+            c = np.sum(np.conj(u1) * d1, axis=0)
+            rhs_u = np.sum(np.conj(u1) * T, axis=0)
+            rhs_d = np.sum(np.conj(d1) * T, axis=0)
+            a11 = 1.0 + lam_rel
+            a22 = 1.0 + lam_rel
+            det = a11 * a22 - np.abs(c) ** 2
+            safe = np.abs(det) > 1e-30
+            dets = np.where(safe, det, 1.0)
+            a1 = (rhs_u * a22 - c * rhs_d) / dets
+            a2 = (a11 * rhs_d - np.conj(c) * rhs_u) / dets
+            A = np.where(su > 0, a1 / np.maximum(su, 1e-300), 0.0)
+            dB = np.where(sd > 0, a2 / np.maximum(sd, 1e-300), 0.0)
+            disc = np.sqrt(np.maximum((a11 - a22) ** 2 + 4 * np.abs(c) ** 2, 0))
+            cond = np.where(safe, (a11 + a22 + disc) / np.maximum(a11 + a22 - disc, 1e-300), np.inf)
+        bad = (~active) | (~safe_u) | (~safe_d)
+        A = np.where(bad, 0.0 + 0j, A)
+        dB = np.where(bad, 0.0 + 0j, dB)
+    B = B0 + dB
+    if cap:
+        magA = np.abs(A)
+        A = np.where(magA > cap, A * cap / np.maximum(magA, 1e-30), A)
+        magB = np.abs(B)
+        B = np.where(magB > cap, B * cap / np.maximum(magB, 1e-30), B)
+    A[0] = 0.0
+    B[0] = 0.0
+    info = dict(den_u=den_u, den_d=den_d, active=active, cond=cond)
+    if return_components:
+        return A, B, info
+    return A, B
+
+
+def apply_two_component_correction(op, A, B):
+    """Deploy Yc = Yo + A*U + B*(Yo-U) on a 1D operator."""
+    def corrected(u):
+        U = np.fft.rfft(u, axis=-1)
+        y = op(u)
+        Yo = np.fft.rfft(y, axis=-1)
+        Yc = Yo + A * U + B * (Yo - U)
+        return np.fft.irfft(Yc, n=y.shape[-1], axis=-1)
     return corrected

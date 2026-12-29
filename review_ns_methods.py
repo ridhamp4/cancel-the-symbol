@@ -69,28 +69,74 @@ def physical_budget(u, spec, wE, wZ, margin=0.0, use_forcing=True):
     return np.maximum(E, Ep) * (1.0 + margin), np.maximum(Z, Zp) * (1.0 + margin)
 
 
-def admissible_alpha(y, delta, Ebud, Zbud, wE, wZ):
-    """Largest alpha in [0,1] with E(y+a*delta)<=Ebud and Z<=Zbud.
+def _quadratic_feasible_interval(a, b, c, tol=0.0):
+    """Solve a*alpha^2 + b*alpha + c <= 0 intersected with [0, 1].
 
-    Energy and enstrophy are diagonal quadratic forms in Fourier space, so
-    each constraint is a scalar quadratic inequality per batch element.
+    Returns (lo, hi); lo > hi denotes an empty feasible set.
+    """
+    a = max(float(a), 0.0)
+    eps = 1e-14 * max(1.0, abs(a), abs(b), abs(c))
+    if a <= eps:
+        if abs(b) <= eps:
+            if c <= tol:
+                return 0.0, 1.0
+            return 1.0, 0.0
+        root = -c / b
+        if b > 0:
+            return 0.0, min(1.0, root)
+        return max(0.0, root), 1.0
+    disc = b * b - 4.0 * a * c
+    if disc < -tol:
+        return 1.0, 0.0
+    root = np.sqrt(max(disc, 0.0))
+    r1 = (-b - root) / (2.0 * a)
+    r2 = (-b + root) / (2.0 * a)
+    lo = max(0.0, r1)
+    hi = min(1.0, r2)
+    if lo > hi:
+        return 1.0, 0.0
+    return lo, hi
+
+
+def admissible_alpha(y, delta, Ebud, Zbud, wE, wZ):
+    """Largest alpha in [0,1] satisfying both energy and enstrophy budgets.
+
+    Each budget is an exact scalar quadratic inequality in alpha in Fourier
+    space.  We compute each feasible interval analytically, intersect them
+    with [0,1], take the upper endpoint of the intersection, and fall back
+    to alpha=0 when the intersection is empty.
     """
     Ey, Zy, Yh = quadratic_energy_enstrophy(y, wE, wZ)
     Ed, Zd, Dh = quadratic_energy_enstrophy(delta, wE, wZ)
     cross = np.real(np.conj(Yh) * Dh)
     E1 = np.sum(cross * wE, axis=(-2, -1))
     Z1 = np.sum(cross * wZ, axis=(-2, -1))
-    ok0 = (Ey <= Ebud) & (Zy <= Zbud)
-    ok1 = (Ey + E1 + Ed <= Ebud) & (Zy + Z1 + Zd <= Zbud)
-    lo = np.zeros_like(Ey)
-    hi = np.ones_like(Ey)
-    for _ in range(28):
-        mid = 0.5 * (lo + hi)
-        ok = ((Ey + mid * E1 + mid * mid * Ed <= Ebud) &
-              (Zy + mid * Z1 + mid * mid * Zd <= Zbud))
-        lo = np.where(ok, mid, lo)
-        hi = np.where(ok, hi, mid)
-    return np.where(ok1, 1.0, np.where(ok0, lo, 0.0))
+    B = np.broadcast_shapes(Ey.shape, Ebud.shape)
+    Ebud = np.broadcast_to(Ebud, B)
+    Zbud = np.broadcast_to(Zbud, B)
+    Ey = np.broadcast_to(Ey, B); Zy = np.broadcast_to(Zy, B)
+    Ed = np.broadcast_to(Ed, B); Zd = np.broadcast_to(Zd, B)
+    E1 = np.broadcast_to(E1, B); Z1 = np.broadcast_to(Z1, B)
+    out = np.zeros(B, dtype=float)
+    for idx in np.ndindex(B):
+        sl = idx[0] if len(B) == 1 else idx
+        tolE = 1e-12 * max(1e-30, abs(float(Ebud[sl])), abs(float(Ey[sl])),
+                           abs(float(Ed[sl])), abs(float(E1[sl])))
+        tolZ = 1e-12 * max(1e-30, abs(float(Zbud[sl])), abs(float(Zy[sl])),
+                           abs(float(Zd[sl])), abs(float(Z1[sl])))
+        loE, hiE = _quadratic_feasible_interval(
+            Ed[sl], E1[sl], Ey[sl] - Ebud[sl], tolE)
+        if loE > hiE:
+            continue
+        loZ, hiZ = _quadratic_feasible_interval(
+            Zd[sl], Z1[sl], Zy[sl] - Zbud[sl], tolZ)
+        if loZ > hiZ:
+            continue
+        lo = max(0.0, loE, loZ)
+        hi = min(1.0, hiE, hiZ)
+        if lo <= hi + 1e-14:
+            out[sl] = min(1.0, max(0.0, hi if hi >= lo else 0.5 * (lo + hi)))
+    return out
 
 
 def guarded_operator(op, C, spec, wE, wZ, margin=0.0,
