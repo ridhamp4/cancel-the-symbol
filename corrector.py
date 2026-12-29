@@ -288,3 +288,168 @@ def exact_symbol(k_idx, n, L, dt_step, c=0.0, nu=0.0):
     """Exact symbol of u_t + c u_x = nu u_xx over one operator step."""
     kphys = 2 * np.pi * np.asarray(k_idx, dtype=float) / L
     return np.exp((-nu * kphys**2 - 1j * c * kphys) * dt_step)
+
+
+def transfer_correction_increment(op, ref, states, lam_rel=1e-3, cap=3.0,
+                                  coh_min=0.5, ridge=True, gate=True,
+                                  use_cap=True, energy_rel=1e-12,
+                                  return_components=False):
+    """Increment-domain transfer correction (1D, rfft axis=-1).
+
+    Fits C_delta mapping F[op(u)-u] to F[ref(u)-u], and deploys
+    ``u + IFFT(C_delta * FFT(op(u)-u))``.  The existing state is never
+    multiplied, which prevents repeated amplification of the state in long
+    nonlinear rollouts.  Dead modes follow the same convention as
+    :func:`transfer_correction`: operator-inactive modes stay at C=1,
+    operator-active/reference-inactive modes are set to 0, and both-inactive
+    modes stay at 1.
+    """
+    Do = np.fft.rfft(op(states) - states, axis=-1)
+    Dr = np.fft.rfft(ref(states) - states, axis=-1)
+    num = np.sum(np.conj(Do) * Dr, axis=0)
+    den_o = np.sum(np.abs(Do) ** 2, axis=0)
+    den_r = np.sum(np.abs(Dr) ** 2, axis=0)
+    e_floor = max(1e-30, energy_rel * max(float(den_o.max()), float(den_r.max())))
+    active_o = den_o >= e_floor
+    active_r = den_r >= e_floor
+    lam = lam_rel * den_r if ridge else np.zeros_like(den_r)
+    C_ls = (num + lam) / (den_o + lam + 1e-300)
+    coh = np.abs(num) / np.sqrt(np.maximum(den_o * den_r, 1e-300))
+    coh = np.where(active_o & active_r, coh, 0.0)
+    if gate:
+        w = np.clip((coh - coh_min) / max(1.0 - coh_min, 1e-9), 0, 1)
+    else:
+        w = np.ones_like(coh)
+    C = 1.0 + w * (C_ls - 1.0)
+    if use_cap:
+        mag = np.abs(C)
+        C = np.where(mag > cap, C * cap / np.maximum(mag, 1e-30), C)
+    C = np.where(active_o, C, 1.0 + 0j)
+    C = np.where(active_o & ~active_r, 0.0 + 0j, C)
+    C[0] = 1.0
+    if len(C) > 1:
+        N = 2 * (len(C) - 1)
+        if N % 2 == 0:
+            C[-1] = np.real(C[-1]) + 0j
+    if return_components:
+        return C, coh, dict(num=num, den_o=den_o, den_r=den_r, w=w,
+                            active_o=active_o, active_r=active_r, C_ls=C_ls)
+    return C, coh
+
+
+def transfer_correction_increment_2d(op, ref, states, lam_rel=1e-3, cap=3.0,
+                                     coh_min=0.5, ridge=True, gate=True,
+                                     use_cap=True, energy_rel=1e-12,
+                                     return_components=False):
+    """2D increment-domain transfer correction (rfft2 over last two axes)."""
+    Do = np.fft.rfft2(op(states) - states, axes=(-2, -1))
+    Dr = np.fft.rfft2(ref(states) - states, axes=(-2, -1))
+    num = np.sum(np.conj(Do) * Dr, axis=0)
+    den_o = np.sum(np.abs(Do) ** 2, axis=0)
+    den_r = np.sum(np.abs(Dr) ** 2, axis=0)
+    e_floor = max(1e-30, energy_rel * max(float(den_o.max()), float(den_r.max())))
+    active_o = den_o >= e_floor
+    active_r = den_r >= e_floor
+    lam = lam_rel * den_r if ridge else np.zeros_like(den_r)
+    C_ls = (num + lam) / (den_o + lam + 1e-300)
+    coh = np.abs(num) / np.sqrt(np.maximum(den_o * den_r, 1e-300))
+    coh = np.where(active_o & active_r, coh, 0.0)
+    if gate:
+        w = np.clip((coh - coh_min) / max(1.0 - coh_min, 1e-9), 0, 1)
+    else:
+        w = np.ones_like(coh)
+    C = 1.0 + w * (C_ls - 1.0)
+    if use_cap:
+        mag = np.abs(C)
+        C = np.where(mag > cap, C * cap / np.maximum(mag, 1e-30), C)
+    C = np.where(active_o, C, 1.0 + 0j)
+    C = np.where(active_o & ~active_r, 0.0 + 0j, C)
+    C[0, 0] = 1.0
+    if return_components:
+        return C, coh, dict(num=num, den_o=den_o, den_r=den_r, w=w,
+                            active_o=active_o, active_r=active_r, C_ls=C_ls)
+    return C, coh
+
+
+def apply_increment_correction(op, C):
+    """Wrap op with an increment-domain multiplier C (1D, last axis)."""
+    def corrected(u):
+        y = op(u)
+        D = np.fft.rfft(y - u, axis=-1)
+        return u + np.fft.irfft(D * C, n=y.shape[-1], axis=-1)
+    return corrected
+
+
+def apply_increment_correction_2d(op, C):
+    """Wrap op with an increment-domain multiplier C (2D)."""
+    def corrected(u):
+        y = op(u)
+        D = np.fft.rfft2(y - u, axes=(-2, -1))
+        return u + np.fft.irfft2(D * C, s=y.shape[-2:], axes=(-2, -1))
+    return corrected
+
+
+def two_component_correction_2d(op, ref, states, lam_rel=1e-2, cap=3.0,
+                                anchor=None, energy_rel=1e-12,
+                                return_components=False):
+    """Two-component 2D correction.
+
+    Fits ``Yc = Yo + A*U + B*(Yo-U)`` to ``Yr`` with a joint ridge.  If
+    ``anchor`` is a complex array (typically ``C_delta - 1`` from the
+    increment-domain fit), it is used as the prior ``B0`` on the increment
+    term and the regression fits only the residual correction on top of
+    ``Yo + B0*(Yo-U)``.  This avoids the near-collinearity of ``U`` and
+    ``Yo-U`` when the deployed operator is close to identity.
+
+    Returns ``(A, B, info)`` where deployment uses
+    ``apply_two_component_correction_2d(op, A, B)``.
+    """
+    U = np.fft.rfft2(states, axes=(-2, -1))
+    Yo = np.fft.rfft2(op(states), axes=(-2, -1))
+    Yr = np.fft.rfft2(ref(states), axes=(-2, -1))
+    D = Yo - U
+    B0 = np.zeros(U.shape[1:], dtype=complex) if anchor is None else np.asarray(anchor)
+    T = Yr - Yo - B0 * D
+    den_u = np.sum(np.abs(U) ** 2, axis=0)
+    den_d = np.sum(np.abs(D) ** 2, axis=0)
+    cross = np.sum(np.conj(U) * D, axis=0)
+    rhs_u = np.sum(np.conj(U) * T, axis=0)
+    rhs_d = np.sum(np.conj(D) * T, axis=0)
+    e_floor = max(1e-30, energy_rel * max(float(den_u.max()), float(den_d.max())))
+    active = (den_u + den_d) >= e_floor
+    joint = lam_rel * (den_u + den_d)
+    lam_u = joint + 1e-300
+    lam_d = joint + 1e-300
+    a11 = den_u + lam_u
+    a22 = den_d + lam_d
+    det = a11 * a22 - np.abs(cross) ** 2
+    safe = np.abs(det) > 1e-30
+    dets = np.where(safe, det, 1.0)
+    A = (rhs_u * a22 - cross * rhs_d) / dets
+    dB = (a11 * rhs_d - np.conj(cross) * rhs_u) / dets
+    inactive = (~active) | (~safe)
+    A = np.where(inactive, 0.0 + 0j, A)
+    dB = np.where(inactive, 0.0 + 0j, dB)
+    B = B0 + dB
+    if cap:
+        magA = np.abs(A)
+        A = np.where(magA > cap, A * cap / np.maximum(magA, 1e-30), A)
+        magB = np.abs(B)
+        B = np.where(magB > cap, B * cap / np.maximum(magB, 1e-30), B)
+    A[0, 0] = 0.0
+    B[0, 0] = 0.0
+    info = dict(den_u=den_u, den_d=den_d, active=active, det=det)
+    if return_components:
+        return A, B, info
+    return A, B
+
+
+def apply_two_component_correction_2d(op, A, B):
+    """Deploy Yc = Yo + A*U + B*(Yo-U) on a 2D operator."""
+    def corrected(u):
+        U = np.fft.rfft2(u, axes=(-2, -1))
+        y = op(u)
+        Yo = np.fft.rfft2(y, axes=(-2, -1))
+        Yc = Yo + A * U + B * (Yo - U)
+        return np.fft.irfft2(Yc, s=y.shape[-2:], axes=(-2, -1))
+    return corrected
